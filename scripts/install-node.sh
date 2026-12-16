@@ -1,27 +1,68 @@
 #!/usr/bin/env bash
-# Ensure Node.js 22 or newer from NodeSource. Ubuntu's Node.js 18 lacks APIs the
-# aiSystem API needs (fs.statfs, AbortSignal.any).
-# Used by install.sh. Global npm packages such as PM2 are kept.
+# Install the agent's own Node.js and npm from the official Linux release.
 set -euo pipefail
 
-readonly WANT=22
-major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
-if (( major >= WANT )); then
-    echo "Node.js $(node --version) is current."
+readonly STATE_DIR=/var/lib/aisystem
+readonly VERSION=v24.24.0
+die() { echo "Error: $*" >&2; exit 1; }
+(( EUID == 0 )) || die "Run as root."
+
+# Match the SHA-256 values published at https://nodejs.org/dist/v24.24.0/SHASUMS256.txt.
+machine=$(uname -m)
+case $machine in
+    x86_64)
+        arch=x64
+        sha256=dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937
+        ;;
+    aarch64)
+        arch=arm64
+        sha256=b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8
+        ;;
+    ppc64le)
+        arch=ppc64le
+        sha256=a52f3773e53542a2f0f22934dcc262b93bb78007ce60d381188928dea4f5d5ad
+        ;;
+    s390x)
+        arch=s390x
+        sha256=0cd256faf09392721d3ca227f89df0a373f34305da51dbe26617dec9eb2fd98f
+        ;;
+    *) die "No private Node.js runtime is available for Linux $machine." ;;
+esac
+release=node-$VERSION-linux-$arch
+target=$STATE_DIR/$release
+archive=$release.tar.gz
+
+runtime_ok() {
+    [[ -x $1/bin/node && -f $1/lib/node_modules/npm/bin/npm-cli.js &&
+        $("$1/bin/node" --version 2>/dev/null) == "$VERSION" ]]
+}
+
+mkdir -p -m 700 "$STATE_DIR"
+exec {lock_fd}>/run/lock/aisystem-node.lock
+flock -x "$lock_fd"
+if [[ $(readlink "$STATE_DIR/node") == "$release" ]] && runtime_ok "$target"; then
     exit 0
 fi
 
-export DEBIAN_FRONTEND=noninteractive
-apt_options=(-o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=60)
-# Ubuntu's npm pulls in libnode-dev, whose headers conflict with the NodeSource
-# package. NodeSource's nodejs replaces Ubuntu's nodejs and npm itself.
-if dpkg-query -W -f='${Status}' libnode-dev 2>/dev/null | grep -q 'install ok installed'; then
-    apt-get "${apt_options[@]}" remove -y libnode-dev
+staging=$(mktemp -d "$STATE_DIR/.node.XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+if ! runtime_ok "$target"; then
+    command -v curl >/dev/null || die "Install curl before installing aiSystem."
+    echo "Downloading Node.js $VERSION for Linux $arch…"
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 180 \
+        "https://nodejs.org/dist/$VERSION/$archive" -o "$staging/$archive" ||
+        die "Could not download Node.js $VERSION from nodejs.org."
+    printf '%s  %s\n' "$sha256" "$staging/$archive" | sha256sum --check --status ||
+        die "Node.js download failed SHA-256 verification."
+    tar -xzf "$staging/$archive" --no-same-owner -C "$staging" ||
+        die "Could not extract the Node.js archive."
+    runtime_ok "$staging/$release" ||
+        die "Node.js $VERSION could not run here. Verify this Linux system supports the official $arch binary."
+    rm -rf -- "$target"
+    mv -T -- "$staging/$release" "$target"
 fi
-curl -fsSL "https://deb.nodesource.com/setup_${WANT}.x" | bash -
-apt-get "${apt_options[@]}" install -y nodejs
 
-node -e "process.exit(Number(process.versions.node.split('.')[0]) >= $WANT ? 0 : 1)" ||
-    { echo "Node.js is still $(node --version) after the install." >&2; exit 1; }
-command -v npm >/dev/null || { echo "npm is missing after installing Node.js." >&2; exit 1; }
-echo "Installed Node.js $(node --version)."
+# Publish the verified runtime in one step and keep older versions available to running services.
+ln -s -- "$release" "$staging/node"
+mv -Tf -- "$staging/node" "$STATE_DIR/node"
+echo "Installed Node.js $VERSION for aiSystem."

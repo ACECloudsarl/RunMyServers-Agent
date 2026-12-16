@@ -1,3 +1,6 @@
+## 1.9.3 - 2026-12-16
+- The installer downloads and verifies a private copy of Node.js 24 LTS for the agent, Codex and Pi. It no longer needs a system Node.js upgrade, so an unrelated APT repository failure cannot block the Node.js setup.
+
 ## 1.9.2 - 2026-12-16
 - The agent now lives in its public repository, https://github.com/ACECloudsarl/RunMyServers-Agent. The installer and the update clone from there. Checkouts made from the earlier repository move over by themselves on their next update.
 - The repository was rebuilt from a clean history: the code is unchanged apart from the repository address and the removal of internal names from the test data.

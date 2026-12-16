@@ -54,6 +54,8 @@ const MAX_CHAT_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const CHAT_ATTACHMENT_DIR = '/var/lib/aisystem/chat-attachments';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLI_DIRS = ['/root/.local/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+const PRIVATE_NODE_DIR = '/var/lib/aisystem/node/bin';
+const PRIVATE_CLI_DIR = '/var/lib/aisystem/clis/bin';
 const DEFAULT_CONFIG = {
     allow: ['204.168.236.110'],   // addresses served on the TCP port
     port: 9898,                   // 0 = socket only
@@ -138,7 +140,7 @@ function agentCliDirs() {
             path.join(home, '.npm-global', 'bin'), path.join(home, '.bun', 'bin'), path.join(home, '.volta', 'bin'),
             ...nvmBinDirs(home));
     }
-    dirs.push('/snap/bin', '/usr/local/share/npm-global/bin', '/opt/homebrew/bin');
+    dirs.push('/snap/bin', '/usr/local/share/npm-global/bin', '/opt/homebrew/bin', PRIVATE_CLI_DIR);
     return [...new Set(dirs)];
 }
 
@@ -168,8 +170,9 @@ function findAgentCli(name) {
 }
 
 // PATH for the CLIs: their own folders first, so an npm/nvm install finds its "node".
-function agentPath() {
+function agentPath(bin) {
     const dirs = PROVIDERS.map(findAgentCli).filter(Boolean).map(p => path.dirname(p));
+    if (bin && path.dirname(bin) === PRIVATE_CLI_DIR) dirs.unshift(PRIVATE_NODE_DIR, PRIVATE_CLI_DIR);
     return [...new Set([...dirs, ...CLI_DIRS, ...(process.env.PATH || '').split(':').filter(Boolean)])].join(':');
 }
 
@@ -304,12 +307,15 @@ function pm2Listening(socketPath) {
     });
 }
 
+function findPm2() {
+    return findCli('pm2', [...CLI_DIRS, path.dirname(process.execPath), ...nvmBinDirs(HOME)]);
+}
+
 async function pm2ProcessList() {
-    const nodeDir = path.dirname(process.execPath);
-    const pm2 = findCli('pm2', [...CLI_DIRS, nodeDir]);
+    const pm2 = findPm2();
     const pm2Home = process.env.PM2_HOME || path.join(HOME, '.pm2');
     if (!pm2 || !await pm2Listening(path.join(pm2Home, 'rpc.sock'))) return null;
-    const env = { ...process.env, PATH: nodeDir + path.delimiter + (process.env.PATH || '/usr/bin:/bin') };
+    const env = { ...process.env, PATH: [path.dirname(pm2), path.dirname(process.execPath), process.env.PATH || '/usr/bin:/bin'].join(path.delimiter) };
     const out = await run(pm2, ['jlist'], 5000, env);
     if (!out.ok) return null;
     try {
@@ -410,7 +416,7 @@ async function serviceChecks() {
         unitState(`pm2-${os.userInfo().username}.service`), pm2Listening(path.join(pm2Home, 'rpc.sock')),
     ]);
     // PM2 counts as installed once it has been used (a home folder) or set to start at boot.
-    const pm2Cli = findCli('pm2', [...CLI_DIRS, path.dirname(process.execPath)]);
+    const pm2Cli = findPm2();
     return {
         nginx,
         pm2: { installed: pm2Up || pm2Unit.installed || Boolean(pm2Cli && fs.existsSync(pm2Home)), up: pm2Up },
@@ -435,10 +441,11 @@ async function nginxStatus() {
 // within 5 s; its keys are added to the report (objects with the same key are merged).
 async function reportHooks() {
     const names = (await fsp.readdir(REPORT_HOOKS).catch(() => [])).filter(n => !n.startsWith('.')).sort();
+    const env = { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` };
     const results = await Promise.all(names.map(async name => {
         const file = path.join(REPORT_HOOKS, name);
         try { fs.accessSync(file, fs.constants.X_OK); } catch { return null; }
-        const out = await run(file, [], 5000);
+        const out = await run(file, [], 5000, env);
         try {
             const value = JSON.parse(out.stdout);
             return value && typeof value === 'object' && !Array.isArray(value) ? { name, value } : { name, error: 'not a JSON object' };
@@ -761,7 +768,7 @@ async function chat(req, res) {
     }
 
     // Credentials sent by the homepage are used for this process only and never stored.
-    const env = cliEnv();
+    const env = cliEnv(bin);
     const anthropicKey = req.headers['x-anthropic-api-key'];
     const openaiKey = req.headers['x-openai-api-key'];
     if (provider === 'claude' && anthropicKey) env.ANTHROPIC_API_KEY = String(anthropicKey);
@@ -923,7 +930,7 @@ async function piModels() {
     if (piModelsCache && Date.now() - piModelsCache.at < 10 * 60 * 1000) return piModelsCache.value;
     const bin = findAgentCli('pi');
     // Pi lists only providers it has a key for; the real key comes with each chat, so a placeholder lists DeepSeek's models.
-    const out = bin ? await run(bin, ['--list-models'], 30000, { ...cliEnv(), DEEPSEEK_API_KEY: 'listing-only', ...piKeyEnv() }) : null;
+    const out = bin ? await run(bin, ['--list-models'], 30000, { ...cliEnv(bin), DEEPSEEK_API_KEY: 'listing-only', ...piKeyEnv() }) : null;
     const list = out ? parsePiModels(out.stdout) : [];
     const def = config.piModel || PI_DEFAULT_MODEL;
     if (list.length && !list.some(m => m.id === def)) list.push({ id: def, label: def.split('/').pop(), description: 'default (no key for it yet)', efforts: PI_THINKING });
@@ -1481,8 +1488,8 @@ function piOwnLogins() {
 }
 
 // The environment every Claude/Codex process gets.
-function cliEnv() {
-    const env = { ...process.env, HOME, PATH: agentPath() };
+function cliEnv(bin) {
+    const env = { ...process.env, HOME, PATH: agentPath(bin) };
     const token = readAuth().claudeOauthToken;
     if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
     return env;
@@ -1490,7 +1497,7 @@ function cliEnv() {
 
 function runCli(file, args, timeout = 15000) {
     return new Promise(resolve => {
-        execFile(file, args, { timeout, env: cliEnv(), cwd: HOME, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        execFile(file, args, { timeout, env: cliEnv(file), cwd: HOME, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
             resolve({ ok: !error, stdout: String(stdout || ''), stderr: String(stderr || '') });
         });
     });
@@ -1647,7 +1654,7 @@ async function startLogin(provider, res) {
 
     const runId = installRunId; // same id as an installation that ran first on this stream
     const args = provider === 'claude' ? ['auth', 'login', '--claudeai'] : ['login', '--device-auth'];
-    const env = cliEnv();
+    const env = cliEnv(bin);
     delete env.CLAUDE_CODE_OAUTH_TOKEN; // log in the CLI itself, not the stored token
     const child = spawn(bin, args, { cwd: HOME, env, stdio: ['pipe', 'pipe', 'pipe'] });
     child.stdin.on('error', () => {});
@@ -1872,7 +1879,7 @@ const parseCliVersion = text => /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/.exec(String
 async function npmLatest(pkg, fresh) {
     const hit = cliLatestCache.get(pkg);
     if (!fresh && hit && Date.now() - hit.at < CLI_LATEST_MS) return hit.version;
-    const npm = findCli('npm', [...PROVIDERS.map(findAgentCli).filter(Boolean).map(p => path.dirname(p)), ...agentCliDirs()]);
+    const npm = findCli('npm', [PRIVATE_NODE_DIR, ...PROVIDERS.map(findAgentCli).filter(Boolean).map(p => path.dirname(p)), ...agentCliDirs()]);
     if (!npm) return hit?.version || null;
     const out = await run(npm, ['view', pkg, 'version'], 20000, { ...process.env, HOME, PATH: `${path.dirname(npm)}:${agentPath()}` });
     const version = out.ok ? parseCliVersion(out.stdout) : null;
@@ -1886,7 +1893,7 @@ async function cliInfo(name, fresh) {
     const real = await fsp.realpath(bin).catch(() => bin);
     const method = real.includes(`/lib/node_modules/${CLI_PACKAGES[name]}/`) ? 'npm'
         : name === 'claude' && /\/\.local\/share\/claude\//.test(real) ? 'native' : 'other';
-    const [out, latest] = await Promise.all([run(bin, ['--version'], 15000, cliEnv()), npmLatest(CLI_PACKAGES[name], fresh)]);
+    const [out, latest] = await Promise.all([run(bin, ['--version'], 15000, cliEnv(bin)), npmLatest(CLI_PACKAGES[name], fresh)]);
     const version = parseCliVersion(out.stdout);
     return { installed: true, path: bin, method, version, latest,
         updateAvailable: Boolean(version && latest && compareVersions(latest, version) > 0 && method !== 'other') };

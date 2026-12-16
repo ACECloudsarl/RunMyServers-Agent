@@ -28,12 +28,18 @@ readonly SECRET_INCLUDE=$CONF_DIR/nginx-secret.conf
 readonly TLS_DIR=$CONF_DIR/tls
 readonly RUN_DIR=/run/aisystem
 readonly BACKUP_DIR=$CONF_DIR/backups
+readonly STATE_DIR=/var/lib/aisystem
+readonly NODE=$STATE_DIR/node/bin/node
 
 die() { echo "Error: $*" >&2; exit 1; }
 require_root() { (( EUID == 0 )) || die "Run as root."; }
 
+agent_node() {
+    if [[ -x $NODE ]]; then "$NODE" "$@"; else node "$@"; fi
+}
+
 config_value() {
-    node -e '
+    agent_node -e '
         const c = (() => { try { return require(process.argv[1]); } catch { return {}; } })();
         const v = c[process.argv[2]];
         if (v !== undefined) console.log(Array.isArray(v) ? v.join(",") : v);' "$CONFIG" "$1"
@@ -103,9 +109,12 @@ status() {
 
 cli_path() {
     # The same places the service looks (server-api.js findAgentCli), so an existing install is reused.
-    local name=$1 dir found home
-    found=$(node -e '
-        try { const c = require("/etc/aisystem/config.json"); if (c.cliPaths && c.cliPaths[process.argv[1]]) console.log(c.cliPaths[process.argv[1]]); } catch {}' "$name" 2>/dev/null)
+    local name=$1 dir found= home
+    if [[ -r $CONFIG ]]; then
+        found=$(agent_node -e '
+            const c = require(process.argv[1]);
+            if (c.cliPaths?.[process.argv[2]]) console.log(c.cliPaths[process.argv[2]]);' "$CONFIG" "$name" 2>/dev/null) || true
+    fi
     [[ -n $found && -x $found ]] && { printf '%s\n' "$found"; return 0; }
     local -a dirs=(/root/.local/bin /usr/local/bin /usr/bin /bin)
     for home in /root /home/*; do
@@ -113,7 +122,7 @@ cli_path() {
         dirs+=("$home/.local/bin" "$home/.claude/local" "$home/.npm-global/bin" "$home/.bun/bin" "$home/.volta/bin")
         for dir in "$home"/.nvm/versions/node/*/bin; do [[ -d $dir ]] && dirs+=("$dir"); done
     done
-    dirs+=(/snap/bin /usr/local/share/npm-global/bin)
+    dirs+=(/snap/bin /usr/local/share/npm-global/bin "$STATE_DIR/clis/bin")
     for dir in "${dirs[@]}"; do
         [[ -x $dir/$name ]] && { printf '%s\n' "$dir/$name"; return 0; }
     done
@@ -125,7 +134,7 @@ cli_path() {
 
 unit_text() {
     local node gid
-    node=$(command -v node)
+    node=$(readlink -f "$NODE")
     gid=$(getent group www-data | cut -d: -f3 || true)
     cat <<EOF
 [Unit]
@@ -157,7 +166,7 @@ EOF
 write_config() {
     mkdir -p "$BACKUP_DIR"
     AISYSTEM_TYPE=$opt_type AISYSTEM_ALLOW=${opt_allow:-} AISYSTEM_PORT=${opt_port:-} AISYSTEM_CWD=${opt_cwd:-} AISYSTEM_SERVICES=${opt_services-unset} \
-    node -e '
+    "$NODE" -e '
         const fs = require("fs");
         const file = process.argv[1];
         let c = {};
@@ -190,7 +199,7 @@ configure_postgresql_hook() {
         fi
         local tmp
         tmp=$(mktemp "$CONF_DIR/.postgresql-hook.XXXXXX")
-        printf '#!/bin/bash\n%s\nexec %q %q\n' "$marker" "$(command -v node)" "$DIR/scripts/report-postgresql.js" >"$tmp"
+        printf '#!/bin/bash\n%s\nexec %q %q\n' "$marker" "$NODE" "$DIR/scripts/report-postgresql.js" >"$tmp"
         if [[ -x $hook ]] && cmp -s "$tmp" "$hook"; then
             rm -f -- "$tmp"
         else
@@ -265,11 +274,9 @@ on() {
     exec {lock_fd}>/run/lock/aisystem-install.lock
     flock -x "$lock_fd"
 
-    if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null; then
-        "$DIR/scripts/install-node.sh"
-    fi
-    node --check "$DIR/server-api.js"
     command -v openssl >/dev/null || die "openssl is missing (apt-get install openssl)."
+    "$DIR/scripts/install-node.sh"
+    "$NODE" --check "$DIR/server-api.js"
 
     mkdir -p "$CONF_DIR/report.d" "$TLS_DIR"
     chmod 700 "$CONF_DIR" "$TLS_DIR"
@@ -327,7 +334,7 @@ on() {
 # never fails the update. Config "installClis": false turns it off (then the first chat that
 # needs a CLI installs it). Output: /var/lib/aisystem/install-clis.log.
 install_clis() {
-    local missing=() cli log=/var/lib/aisystem/install-clis.log
+    local missing=() cli log=$STATE_DIR/install-clis.log
     [[ $(config_value installClis) == false ]] && return 0
     for cli in claude codex pi; do cli_path "$cli" >/dev/null || missing+=("$cli"); done
     (( ${#missing[@]} )) || return 0
@@ -390,8 +397,8 @@ off() {
 }
 
 # Removes everything install.sh put on the server: the service, its settings, keys and certificate,
-# its data, the firewall rules it added and this checkout. Claude Code, Codex, Pi and Node.js stay
-# (other software may use them); their logins in /root stay too.
+# its data, the firewall rules it added and this checkout. This includes the private Node.js
+# runtime and npm packages under /var/lib/aisystem. Existing system tools and logins in /root stay.
 uninstall() {
     if chats_running && [[ ${1:-} != --force ]]; then
         die "Chats are running (see GET /v1/processes). Wait, or use --force to end them."
@@ -406,7 +413,7 @@ uninstall() {
             ufw --force delete "$n" >/dev/null || true
         done
     fi
-    rm -rf "$CONF_DIR" /var/lib/aisystem "$RUN_DIR"
+    rm -rf "$CONF_DIR" "$STATE_DIR" "$RUN_DIR"
     echo "aiSystem is removed: service, settings, keys and data. The dashboard can no longer reach this server."
     if [[ $DIR == /opt/AiMonitoring ]]; then
         cd /

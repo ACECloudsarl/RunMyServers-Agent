@@ -37,9 +37,9 @@ sudo git clone https://github.com/ACECloudsarl/RunMyServers-Agent.git /opt/AiMon
 sudo /opt/AiMonitoring/install.sh on
 ```
 
-Requirements: a Linux server with systemd and a public IP address. On Debian and Ubuntu, Node.js 22
-is installed if missing; on other distributions, install Node.js 22 first. The dashboard reaches the agent on TCP port 9898:
-if your provider has a firewall, allow that port from `204.168.236.110`.
+Requirements include Linux with systemd and glibc (x86-64, ARM64, PowerPC 64 LE, or s390x), curl
+with access to `nodejs.org`, and a public IP address reachable by the dashboard. If your provider
+has a firewall, allow TCP port 9898 from `204.168.236.110`.
 
 ## Remove
 
@@ -48,8 +48,9 @@ sudo /opt/AiMonitoring/install.sh uninstall
 ```
 
 This stops and removes the service, its settings, keys, certificate, data, the firewall rules it
-added, and `/opt/AiMonitoring`. Claude Code, Codex, Pi and Node.js stay installed. To only stop the
-agent: `sudo systemctl disable --now aisystem-api`.
+added, and `/opt/AiMonitoring`. It also removes the agent's private Node.js runtime and npm
+packages. Separately installed tools and their logins stay on the server. To stop the agent and
+keep its settings, run `sudo systemctl disable --now aisystem-api`.
 
 ## Reference
 
@@ -66,10 +67,11 @@ in the stream as `{"type":"edge_api_install","state","text"}` (`started`, `outpu
 then runs the message.
 Logging them in is done from the dashboard, see [Logins](#logins).
 
-`install.sh on` installs Node.js 22 if needed (NodeSource), writes
-`/etc/aisystem/config.json`, creates a self-signed TLS certificate, and starts
-`aisystem-api.service`. It prints the agent IP, URL, and certificate fingerprint for the
-dashboard. Run it again at any time; it changes only what differs.
+`install.sh on` downloads and verifies the official Node.js 24 LTS archive and stores it in
+`/var/lib/aisystem`. The agent reuses that copy on later runs and installs missing Codex and Pi
+packages there with its own npm. The installer writes `/etc/aisystem/config.json`, creates a
+self-signed TLS certificate, and starts `aisystem-api.service`. It prints the agent IP, URL,
+and certificate fingerprint for the dashboard.
 
 Use `./install.sh on main` for a main server. This enables the PostgreSQL report
 hook for local Ubuntu/Debian clusters. The hook uses the existing local PostgreSQL

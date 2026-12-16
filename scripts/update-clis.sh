@@ -8,6 +8,8 @@
 set -uo pipefail
 
 readonly DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly NODE_BIN=/var/lib/aisystem/node/bin
+readonly CLI_PREFIX=/var/lib/aisystem/clis
 export HOME=/root
 export PATH="/root/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
@@ -17,7 +19,11 @@ exec {lock_fd}>/run/lock/aisystem-install-clis.lock
 flock -w 600 "$lock_fd" || { echo "Another installation or update is still running."; exit 1; }
 
 cli_path() { "$DIR/install.sh" cli-path "$1"; }
-version_of() { "$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*' | head -1; }
+version_of() {
+    local bin=$1 dir=${1%/*}
+    [[ $dir != "$CLI_PREFIX/bin" ]] || dir=$NODE_BIN
+    PATH="$dir:$PATH" "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*' | head -1
+}
 package_of() {
     case $1 in
         claude) echo @anthropic-ai/claude-code ;;
@@ -44,11 +50,15 @@ for cli in "${wanted[@]}"; do
         # the npm prefix it was installed into (an nvm Node, /usr, /usr/local…), updated in place
         prefix=${real%%/lib/node_modules/*}
         bindir=$(dirname "$bin")
-        npm=$bindir/npm
-        [[ -x $npm ]] || npm=$prefix/bin/npm
-        [[ -x $npm ]] || npm=$(command -v npm) || { echo "$cli: npm not found next to $bin"; failed=1; continue; }
+        if [[ $prefix == "$CLI_PREFIX" ]]; then
+            npm=$NODE_BIN/npm
+        else
+            npm=$bindir/npm
+            [[ -x $npm ]] || npm=$prefix/bin/npm
+            [[ -x $npm ]] || npm=$(command -v npm) || { echo "$cli: npm not found next to $bin"; failed=1; continue; }
+        fi
         echo "Updating $cli ${before:-?} with npm ($pkg@latest in $prefix)…"
-        if ! PATH="$bindir:$prefix/bin:$PATH" "$npm" install -g --prefix "$prefix" --no-fund --no-audit "$pkg@latest" >"$log" 2>&1; then
+        if ! PATH="$bindir:$prefix/bin:${npm%/*}:$PATH" "$npm" install -g --prefix "$prefix" --no-fund --no-audit "$pkg@latest" >"$log" 2>&1; then
             echo "$cli: npm install failed. Last lines of $log:"
             tail -n 5 "$log"
             failed=1
