@@ -1,3 +1,7 @@
+## 1.10.0 - 2026-12-16
+- Approvals: a chat can now ask before every command or file change. Started with approval "manual" (the dashboard's new default), Claude Code, Codex and Pi stop before each command, file write or edit, web fetch or MCP tool, and show the exact command or change in the chat. Nothing runs until you approve it; a denied step is skipped and the AI is told you refused it. Reading files and searching still run without asking. Unanswered approvals are denied after an hour, and stopping the chat cancels them.
+- New route POST /v1/chat/approve to answer an approval.
+
 ## 1.9.4 - 2026-12-16
 - The agent now lives in /opt/RunMyServers-Agent, named like its repository. On the next update a server makes a fresh checkout there and runs from it; the old /opt/AiMonitoring folder is then removed (if it had local changes, it is kept in /var/lib/aisystem/old-AiMonitoring-<time> instead). Settings, keys and data stay where they are.
 

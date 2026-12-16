@@ -33,6 +33,40 @@ test('chat commands', () => {
         '--skip-git-repo-check', '01a24c41-424f-7a80-9fdd-5d94af5232cd', '-']);
 });
 
+test('manual approval adds the approval hook to every CLI', () => {
+    const claude = api.chatCommand({ provider: 'claude', approval: 'manual' }).args;
+    const settings = JSON.parse(claude[claude.indexOf('--settings') + 1]);
+    assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /scripts\/approval-hook\.js"$/);
+    assert.equal(settings.hooks.PreToolUse[0].matcher, '*');
+    const codex = api.chatCommand({ provider: 'codex', approval: 'manual' }).args;
+    assert.ok(codex.includes('--dangerously-bypass-hook-trust'));
+    assert.match(codex[codex.indexOf('-c') + 1], /^hooks\.PreToolUse=\[\{matcher="\*",hooks=\[\{type="command",command='.*approval-hook\.js"'/);
+    const pi = api.chatCommand({ provider: 'pi', approval: 'manual' }).args;
+    assert.match(pi[pi.indexOf('--extension') + 1], /scripts\/approval-pi\.js$/);
+    for (const provider of ['claude', 'codex', 'pi']) {
+        const auto = api.chatCommand({ provider, approval: 'auto' }).args.join(' ');
+        assert.doesNotMatch(auto, /approval-|--settings|hook-trust/);
+    }
+    assert.match(api.validateChat({ message: 'hi', approval: 'sometimes' }), /approval/);
+    assert.equal(api.validateChat({ message: 'hi', approval: 'manual' }), null);
+});
+
+test('tool calls are described exactly for approval', () => {
+    assert.equal(api.describeToolCall('Read', { file_path: '/etc/hosts' }), null);
+    assert.equal(api.describeToolCall('grep', { pattern: 'x' }), null);
+    assert.deepEqual(api.describeToolCall('Bash', { command: 'systemctl restart nginx', description: 'Restart nginx' }),
+        { tool: 'Bash', title: 'Run a command', command: 'systemctl restart nginx', why: 'Restart nginx' });
+    assert.equal(api.describeToolCall('bash', { command: 'rm -rf /tmp/x' }).command, 'rm -rf /tmp/x');
+    const edit = api.describeToolCall('Edit', { file_path: '/etc/nginx/nginx.conf', old_string: 'a', new_string: 'b' });
+    assert.equal(edit.command, '/etc/nginx/nginx.conf');
+    assert.equal(edit.detail, '- a\n+ b');
+    assert.equal(api.describeToolCall('edit', { path: '/x', edits: [{ oldText: '1', newText: '2' }] }).detail, '- 1\n+ 2');
+    assert.equal(api.describeToolCall('Write', { file_path: '/x', content: 'hello' }).detail, 'hello');
+    assert.match(api.describeToolCall('apply_patch', { command: '*** Begin Patch' }).command, /Begin Patch/);
+    assert.equal(api.describeToolCall('mcp__db__query', { sql: 'DROP TABLE x' }).title, 'Use mcp__db__query');
+    assert.match(api.describeToolCall('Bash', { command: 'x'.repeat(30000) }).command, /more characters\)$/);
+});
+
 test('chat requests are validated', () => {
     assert.equal(api.validateChat({ message: 'hi' }), null);
     assert.match(api.validateChat({ provider: 'gpt', message: 'hi' }), /provider/);

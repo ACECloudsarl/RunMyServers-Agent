@@ -23,6 +23,8 @@
 //                                         -> the CLI's newline-delimited JSON events, streamed
 //   GET  /v1/chat/attach?runId=|sessionId= a running chat's stream again: everything so far, then live
 //   POST /v1/chat/stop                    {runId}, {sessionId} or {pid}
+//   POST /v1/chat/approve                 {runId, id, decision: approve|deny, reason?} answers an approval
+//                                         asked in a chat started with approval "manual" (see Approvals)
 //   GET  /v1/sessions?provider=claude[&cwd=/opt/x]   all sessions, or one folder's
 //   GET  /v1/sessions/<id>?provider=claude&limit=500
 //   GET  /v1/clis[?check=1]               installed and newest versions of the CLIs, auto-update state
@@ -46,6 +48,8 @@ const SECRET_FILE = path.join(CONFIG_DIR, 'secret');
 const REPORT_HOOKS = path.join(CONFIG_DIR, 'report.d');
 const SOCKET = process.env.AISYSTEM_SOCKET || '/run/aisystem/api.sock';
 const RESTART_FLAG = path.join(path.dirname(SOCKET), 'restart-requested');
+const APPROVAL_SOCKET = process.env.AISYSTEM_APPROVAL_SOCKET || path.join(path.dirname(SOCKET), 'approval.sock');
+const APPROVAL_WAIT_MS = 60 * 60 * 1000; // an approval nobody answers is denied after an hour
 const SELF_DIR = __dirname;
 const HOME = os.homedir();
 const MAX_RUN_SECONDS = 4 * 3600;
@@ -651,18 +655,31 @@ function claudeProjectDir(cwd) {
 // passed as an argument, so text starting with "-" cannot become an option.
 const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
-function chatCommand({ provider, sessionId, sessionFile, model, effort, partial }) {
+// With approval "manual", every tool call that can change something waits for the operator: Claude Code
+// and Codex run scripts/approval-hook.js before each tool (a PreToolUse hook), Pi loads
+// scripts/approval-pi.js. Both ask this service over APPROVAL_SOCKET and wait for the answer.
+const APPROVAL_HOOK = path.join(SELF_DIR, 'scripts', 'approval-hook.js');
+const APPROVAL_PI = path.join(SELF_DIR, 'scripts', 'approval-pi.js');
+const approvalHookCommand = () => `${JSON.stringify(process.execPath)} ${JSON.stringify(APPROVAL_HOOK)}`;
+
+function chatCommand({ provider, sessionId, sessionFile, model, effort, partial, approval }) {
+    const manual = approval === 'manual';
     if (provider === 'pi') {
         // JSON events on stdout; the piped message is the prompt. Pi asks before resuming a
         // session from another folder, so a session is opened by its file, in its own folder.
         const args = ['--mode', 'json', '--model', model || config.piModel || PI_DEFAULT_MODEL];
         if (effort) args.push('--thinking', effort === 'ultra' ? 'max' : effort);
         if (sessionId) args.push('--session', sessionFile || sessionId);
+        if (manual) args.push('--extension', APPROVAL_PI);
         return { bin: findAgentCli('pi'), args };
     }
     if (provider === 'claude') {
         const args = ['-p', '--output-format', 'stream-json', '--verbose',
             '--permission-mode', 'acceptEdits', '--allowedTools', ...CLAUDE_TOOLS];
+        if (manual) {
+            args.push('--settings', JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*',
+                hooks: [{ type: 'command', command: approvalHookCommand(), timeout: MAX_RUN_SECONDS }] }] } }));
+        }
         if (partial) args.push('--include-partial-messages');
         if (sessionId) args.push('--resume', sessionId);
         if (model) args.push('--model', model);
@@ -672,6 +689,10 @@ function chatCommand({ provider, sessionId, sessionFile, model, effort, partial 
     const args = ['exec'];
     if (sessionId) args.push('resume');
     args.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
+    if (manual) { // a hook given on the command line is not "trusted" by Codex until this flag says so
+        args.push('--dangerously-bypass-hook-trust', '-c',
+            `hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command='${approvalHookCommand()}',timeout=${MAX_RUN_SECONDS}}]}]`);
+    }
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     if (sessionId) args.push(sessionId);
@@ -690,6 +711,7 @@ function validateChat(body) {
         return 'model is not a valid model name.';
     }
     if (body.effort !== undefined && !EFFORTS.includes(body.effort)) return `effort must be one of ${EFFORTS.join(', ')}.`;
+    if (body.approval !== undefined && !['manual', 'auto'].includes(body.approval)) return 'approval must be "manual" or "auto".';
     if (body.cwd !== undefined && !(typeof body.cwd === 'string' && path.isAbsolute(body.cwd))) {
         return 'cwd must be an absolute path.';
     }
@@ -748,7 +770,9 @@ async function chat(req, res) {
     const buf = createRunBuffer();
     buf.listen(res);
     const write = line => buf.push(line);
-    write(JSON.stringify({ type: 'edge_api_run', runId, provider, cwd, hostname: os.hostname(), startedAt }));
+    const approval = body.approval === 'manual' ? 'manual' : 'auto';
+    // "approval" tells the dashboard this agent knows approvals: an older one leaves it out
+    write(JSON.stringify({ type: 'edge_api_run', runId, provider, cwd, hostname: os.hostname(), startedAt, approval }));
 
     // A missing CLI is installed right here (Claude Code and Codex together; Pi on its own), and the chat goes on.
     if (!bin) {
@@ -774,13 +798,18 @@ async function chat(req, res) {
     if (provider === 'claude' && anthropicKey) env.ANTHROPIC_API_KEY = String(anthropicKey);
     if (provider === 'codex' && openaiKey) Object.assign(env, { OPENAI_API_KEY: String(openaiKey), CODEX_API_KEY: String(openaiKey) });
     if (provider === 'pi') Object.assign(env, piKeyEnv(), headerKeys);
+    // the hook finds its chat by this token; without it every tool call is refused
+    const approvalToken = approval === 'manual' ? crypto.randomBytes(32).toString('hex') : null;
+    delete env.AISYSTEM_APPROVAL;
+    if (approvalToken) Object.assign(env, { AISYSTEM_APPROVAL: approvalToken, AISYSTEM_APPROVAL_SOCKET: APPROVAL_SOCKET });
 
     const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     child.stdin.on('error', () => {});
     child.stdin.end(body.message);
     const record = { runId, provider, cwd, sessionId: body.sessionId || null, startedAt, child, buf,
-        message: String(body.message).slice(0, MAX_ATTACH_MESSAGE) };
+        message: String(body.message).slice(0, MAX_ATTACH_MESSAGE), approval, approvals: new Map() };
     runs.set(runId, record);
+    if (approvalToken) approvalRuns.set(approvalToken, record);
     const timer = setTimeout(() => child.kill('SIGTERM'), MAX_RUN_SECONDS * 1000);
 
     let stderr = '';
@@ -795,6 +824,8 @@ async function chat(req, res) {
     child.on('close', (code, signal) => {
         clearTimeout(timer);
         runs.delete(runId);
+        if (approvalToken) approvalRuns.delete(approvalToken);
+        for (const id of [...record.approvals.keys()]) decideApproval(record, id, 'cancelled');
         write(JSON.stringify({ type: 'edge_api_exit', runId, sessionId: record.sessionId, code, signal,
             stderr: code === 0 ? undefined : stderr.trim() || undefined }));
         buf.end();
@@ -802,6 +833,144 @@ async function chat(req, res) {
         setTimeout(() => endedRuns.delete(runId), ENDED_RUN_KEEP_MS).unref();
         maybeRestart();
     });
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+//
+// A chat started with approval "manual" asks before each tool call that can change something (commands,
+// file writes and edits, web fetches, MCP tools). The hook connects to APPROVAL_SOCKET (root only) and sends
+// one line {token, tool, input, cwd}; the chat's stream then gets
+//   {"type":"edge_api_approval","state":"pending","id","runId","tool","title","command","detail"?,"why"?,"cwd","at"}
+// with the exact command or file change. POST /chat/approve answers it, and the stream gets
+//   {"type":"edge_api_approval","state":"approved"|"denied"|"expired"|"cancelled","id","runId","at"}.
+// The hook gets {"allow": true} or {"allow": false, "reason"}. Anything unclear is refused.
+
+const approvalRuns = new Map(); // approval token -> chat record
+const READ_ONLY_TOOLS = new Set([
+    'Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'TodoWrite', 'TodoRead', 'WebSearch', 'Task', 'Agent', 'TaskOutput',
+    'BashOutput', 'ToolSearch', 'Skill', 'ExitPlanMode', 'EnterPlanMode', // Claude Code (a subagent's own tools are asked for too)
+    'read', 'grep', 'find', 'ls', // Pi
+]);
+const APPROVAL_TEXT_MAX = 20000;
+const clipApprovalText = text => text.length > APPROVAL_TEXT_MAX
+    ? `${text.slice(0, APPROVAL_TEXT_MAX)}\n… (${text.length - APPROVAL_TEXT_MAX} more characters)` : text;
+const asText = value => (typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2));
+const diffText = (before, after) => [...asText(before ?? '').split('\n').map(l => `- ${l}`),
+    ...asText(after ?? '').split('\n').map(l => `+ ${l}`)].join('\n');
+
+// What the operator is asked to approve, or null for a tool that only reads.
+function describeToolCall(tool, input) {
+    tool = String(tool || '');
+    input = input && typeof input === 'object' ? input : {};
+    if (READ_ONLY_TOOLS.has(tool)) return null;
+    let call;
+    if (/^(bash|shell|exec_command|local_shell)$/i.test(tool)) {
+        const command = Array.isArray(input.command) ? input.command.join(' ') : asText(input.command ?? input.cmd ?? '');
+        call = { title: 'Run a command', command, why: typeof input.description === 'string' ? input.description : undefined };
+    } else if (/^write$/i.test(tool)) {
+        call = { title: 'Write a file', command: asText(input.file_path ?? input.path ?? ''), detail: asText(input.content ?? '') };
+    } else if (/^edit$/i.test(tool) && Array.isArray(input.edits)) { // Pi
+        call = { title: 'Edit a file', command: asText(input.path ?? input.file_path ?? ''),
+            detail: input.edits.map(e => diffText(e.oldText ?? e.old_string, e.newText ?? e.new_string)).join('\n\n') };
+    } else if (/^edit$/i.test(tool)) {
+        call = { title: 'Edit a file', command: asText(input.file_path ?? input.path ?? ''),
+            detail: diffText(input.old_string ?? input.oldText, input.new_string ?? input.newText) + (input.replace_all ? '\n(every occurrence)' : '') };
+    } else if (tool === 'MultiEdit') {
+        call = { title: 'Edit a file', command: asText(input.file_path ?? ''),
+            detail: (Array.isArray(input.edits) ? input.edits : []).map(e => diffText(e.old_string, e.new_string)).join('\n\n') };
+    } else if (tool === 'NotebookEdit') {
+        call = { title: 'Edit a notebook', command: asText(input.notebook_path ?? ''), detail: asText(input.new_source ?? '') };
+    } else if (tool === 'WebFetch') {
+        call = { title: 'Fetch a web page', command: asText(input.url ?? ''), detail: input.prompt ? asText(input.prompt) : undefined };
+    } else if (/^apply_patch$/i.test(tool)) {
+        call = { title: 'Change files', command: asText(input.command ?? input.patch ?? input.input ?? input) };
+    } else {
+        call = { title: `Use ${tool}`, command: asText(input) };
+    }
+    return { tool, title: call.title, command: clipApprovalText(call.command),
+        ...(call.detail && { detail: clipApprovalText(call.detail) }), ...(call.why && { why: call.why.slice(0, 500) }) };
+}
+
+const APPROVAL_REASONS = {
+    denied: 'The operator denied this in RunMyServers, so it did not run. Do not try to do the same another way: '
+        + 'explain what you wanted to do and ask the operator how to go on.',
+    expired: 'Nobody approved this within an hour, so it did not run.',
+    cancelled: 'The chat was stopped before this was approved, so it did not run.',
+};
+
+function answerHook(socket, allow, reason) {
+    if (!socket.destroyed) socket.end(JSON.stringify(allow ? { allow: true } : { allow: false, reason }) + '\n');
+}
+
+// Settles one waiting approval; false when it is not waiting (anymore).
+function decideApproval(record, id, state, note) {
+    const waiting = record.approvals.get(id);
+    if (!waiting) return false;
+    record.approvals.delete(id);
+    clearTimeout(waiting.timer);
+    const reason = state === 'denied' && note ? `${APPROVAL_REASONS.denied} The operator said: ${note}` : APPROVAL_REASONS[state];
+    answerHook(waiting.socket, state === 'approved', reason);
+    record.buf.push(JSON.stringify({ type: 'edge_api_approval', state, id, runId: record.runId, at: new Date().toISOString(),
+        ...(state === 'denied' && note && { note }) }));
+    return true;
+}
+
+function requestApproval(request, socket) {
+    const record = typeof request?.token === 'string' ? approvalRuns.get(request.token) : null;
+    if (!record || record.buf.ended) {
+        return answerHook(socket, false, 'This tool call is not part of a chat started from RunMyServers, so it cannot be approved.');
+    }
+    const call = describeToolCall(request.tool, request.input);
+    if (!call) return answerHook(socket, true);
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => decideApproval(record, id, 'expired'), APPROVAL_WAIT_MS);
+    timer.unref();
+    record.approvals.set(id, { socket, timer });
+    socket.on('close', () => decideApproval(record, id, 'cancelled')); // the CLI went away (stopped, killed)
+    record.buf.push(JSON.stringify({ type: 'edge_api_approval', state: 'pending', id, runId: record.runId, ...call,
+        cwd: typeof request.cwd === 'string' ? request.cwd : record.cwd, at: new Date().toISOString() }));
+}
+
+function startApprovalServer() {
+    fs.rmSync(APPROVAL_SOCKET, { force: true });
+    const server = net.createServer(socket => {
+        let text = '';
+        socket.setEncoding('utf8');
+        socket.on('error', () => {});
+        const onData = chunk => {
+            text += chunk;
+            const end = text.indexOf('\n');
+            if (end < 0) { if (text.length > 4 * 1024 * 1024) socket.destroy(); return; }
+            socket.off('data', onData);
+            let request = null;
+            try { request = JSON.parse(text.slice(0, end)); } catch {}
+            requestApproval(request, socket);
+        };
+        socket.on('data', onData);
+    });
+    const oldMask = process.umask(0o077); // root only, from the moment the socket exists
+    server.listen(APPROVAL_SOCKET, () => {
+        process.umask(oldMask);
+        fs.chmodSync(APPROVAL_SOCKET, 0o600);
+    });
+    server.on('error', error => { process.umask(oldMask); console.error(`Approval socket: ${error.message}`); });
+    return server;
+}
+
+// POST /chat/approve {runId, id, decision: "approve"|"deny", reason?}
+async function approve(req, res) {
+    const body = await readBody(req);
+    if (typeof body.id !== 'string' || !UUID_RE.test(body.id) || !['approve', 'deny'].includes(body.decision)) {
+        return sendJson(res, 400, { error: 'Send the approval id and a decision: approve or deny.' });
+    }
+    const record = [...runs.values()].find(r => (body.runId ? r.runId === body.runId : true) && r.approvals?.has(body.id));
+    const note = typeof body.reason === 'string' ? body.reason.trim().slice(0, 1000) : '';
+    const state = body.decision === 'approve' ? 'approved' : 'denied';
+    if (!record || !decideApproval(record, body.id, state, note)) {
+        return sendJson(res, 404, { error: 'This is no longer waiting for an answer: it was answered already, it expired, or the chat ended.' });
+    }
+    sendJson(res, 200, { state });
 }
 
 // Installs whichever of Claude Code / Codex is missing with scripts/install-clis.sh and
@@ -2192,6 +2361,7 @@ async function handle(req, res) {
         return storeChatAttachment(req, res, attachment[1] + (attachment[2] || ''));
     }
     if (req.method === 'POST' && route === '/chat/stop') return stop(req, res);
+    if (req.method === 'POST' && route === '/chat/approve') return approve(req, res);
     if (req.method === 'POST' && route === '/exec') return startExec(req, res);
     if (req.method === 'POST' && route === '/exec/stop') return stopExec(req, res);
     if (req.method === 'GET' && route === '/exec') { // recent commands, newest first
@@ -2267,6 +2437,7 @@ function main() {
         console.log(`aiSystem API listening on ${SOCKET}`);
     });
     servers.push(local);
+    servers.push(startApprovalServer());
 
     if (config.port) {
         const remote = https.createServer({ cert: fs.readFileSync(config.tlsCert), key: fs.readFileSync(config.tlsKey) }, onRequest);
@@ -2294,4 +2465,4 @@ module.exports = { createRunBuffer, parseStubStatus, parseCacheZones, parseDiskS
     claudeSessionInfo, codexSessionInfo, parsePs, mergeReport, normalizeIp, listDirs, pm2Logs,
     loginHints, isLoginCode, validateAuthBody, stripAnsi, agentCliDirs, findAgentCli, compareVersions,
     validateExec, execUnitArgs, readLogLines, parseUnitState, serviceChecks,
-    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader };
+    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall };

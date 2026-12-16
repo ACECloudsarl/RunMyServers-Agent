@@ -14,7 +14,8 @@ installer.
 The agent runs as root, because finding and fixing server problems needs root. It answers only the
 RunMyServers dashboard (by IP address, over HTTPS with a certificate the dashboard pins) and a local
 socket protected by a secret only root can read. Chats and commands run only when you start them from your dashboard.
-Details: [Access and security](#access-and-security).
+With approvals on (the dashboard's default), the AI asks you before every command or file change and
+shows you exactly what it will run. Details: [Access and security](#access-and-security).
 
 ## Install
 
@@ -208,8 +209,31 @@ The service runs as root, so access is narrow:
   add the header from `/etc/aisystem/nginx-secret.conf` (root-only), so other local
   users cannot use the socket.
 
-Chats run with every tool allowed and no confirmation, and `POST /exec` runs any command as
-root. Whoever can reach the API controls the server.
+A chat started with `"approval": "auto"` (or without `approval`) runs with every tool allowed and no
+confirmation, and `POST /exec` runs any command as root. Whoever can reach the API controls the server.
+
+### Approvals
+
+A chat started with `"approval": "manual"` asks before every tool call that can change something:
+shell commands, writing and editing files, fetching web pages, MCP tools. Only reading tools
+(`Read`, `Grep`, `Glob`, `WebSearch`, ... and Pi's `read`, `grep`, `find`, `ls`) run without asking.
+
+- Claude Code and Codex get a PreToolUse hook on their command line (`scripts/approval-hook.js`;
+  Codex with `--dangerously-bypass-hook-trust`, since a hook given on the command line is not in its
+  trust list). Pi loads `scripts/approval-pi.js` with `--extension`. Nothing is written to their own
+  settings, and chats with `"approval": "auto"` run as before.
+- Before each call the hook asks the agent over `/run/aisystem/approval.sock` (root only) with a
+  token that only that chat's process has, and waits. The chat's stream gets
+  `{"type":"edge_api_approval","state":"pending","id","runId","tool","title","command","detail"?,"why"?,"cwd","at"}`:
+  `command` is the exact command (or the file, or the patch), `detail` the new file content or the
+  change (`- old` / `+ new` lines), `why` the AI's own description, when it gives one.
+- `POST /chat/approve {"runId","id","decision":"approve"|"deny","reason"?}` answers it, and the
+  stream gets `{"type":"edge_api_approval","state":"approved"|"denied","id","runId","at"}`. A denied
+  call does not run, and the AI is told that the operator refused it (with the reason, if given).
+- Not answered within an hour: `expired`. The chat stopped first: `cancelled`. Neither runs.
+  Anything unclear (no token, the agent unreachable, input that cannot be read) is refused.
+- `edge_api_run` says `"approval": "manual"` or `"auto"`, so the dashboard can check that the agent
+  enforces it (agents before 1.10.0 leave it out).
 
 ## API
 
@@ -225,7 +249,7 @@ out. (A local nginx can also serve it through the local socket, see above.)
 | `GET /processes` | Every Claude Code, Codex and Pi process on the server: `pid`, `provider`, `source` (`api`, `terminal`, `other`), `sessionId`, `status`, `tty`, `cwd`, `startedAt`, `elapsedSeconds`, `command`. |
 | `GET /projects` | Folders that have sessions (with counts), `defaultCwd`, and suggested folders. |
 | `GET /dirs?path=/opt` | Sub-folders of a folder (`name`, `path`, `git`, `hidden`) and its `parent`, for a folder picker. |
-| `POST /chat` | A message of exactly `/login` starts that CLI's login instead, see [Logins](#logins). `{"provider": "claude"\|"codex"\|"pi", "message", "sessionId"?, "cwd"?, "model"?, "effort"?, "partial"?}`. Streams newline-delimited JSON: `{"type":"edge_api_run","runId","cwd",...}`, the CLI's own events, then `{"type":"edge_api_exit","sessionId","code",...}`. New sessions start in `cwd` (default `defaultCwd`); a resumed session always runs in the folder it was started in. `partial: true` adds Claude's token-by-token events. Pi streams its `--mode json` events (a `session` header with the session `id`, then `message_update`, `message_end`, `tool_execution_*`, ...); `effort` is its thinking level (`off` to `max`). 409 if the session is already answering. Optional headers `X-Anthropic-Api-Key` / `X-OpenAI-Api-Key` / `X-Pi-Api-Keys` (JSON, see [Logins](#logins)) are passed to that run only. |
+| `POST /chat` | A message of exactly `/login` starts that CLI's login instead, see [Logins](#logins). `{"provider": "claude"\|"codex"\|"pi", "message", "sessionId"?, "cwd"?, "model"?, "effort"?, "partial"?, "approval"?}`. `approval: "manual"` asks before every change, see [Approvals](#approvals). Streams newline-delimited JSON: `{"type":"edge_api_run","runId","cwd",...}`, the CLI's own events, then `{"type":"edge_api_exit","sessionId","code",...}`. New sessions start in `cwd` (default `defaultCwd`); a resumed session always runs in the folder it was started in. `partial: true` adds Claude's token-by-token events. Pi streams its `--mode json` events (a `session` header with the session `id`, then `message_update`, `message_end`, `tool_execution_*`, ...); `effort` is its thinking level (`off` to `max`). 409 if the session is already answering. Optional headers `X-Anthropic-Api-Key` / `X-OpenAI-Api-Key` / `X-Pi-Api-Keys` (JSON, see [Logins](#logins)) are passed to that run only. |
 | `GET /auth` | `{claude: {installed, loggedIn, method, tokenStored, tokenStoredAt, loginPending}, codex: {installed, loggedIn, method, loginPending}, pi: {installed, loggedIn, keys (provider names), piLogins, defaultModel}}`. Never returns secrets. |
 | `POST /auth` | `{"claudeOauthToken"?, "codexAuthJson"?, "apiKeys"?}`, see [Logins](#logins). Returns the new `GET /auth`. |
 | `POST /exec` | Run a shell command as root, like a terminal over SSH, see [Commands](#commands). `{"command", "cwd"?, "timeoutSeconds"?}`. Streams `edge_api_exec` events. |
@@ -234,6 +258,7 @@ out. (A local nginx can also serve it through the local socket, see above.)
 | `GET /exec/<runId>` | One command's state and output (`log`, the last 200 KB; `truncated`). |
 | `PUT /chat/attachments/<uuid>[.<extension>]` | Stores the binary request body as a chat attachment, up to 20 MB, and returns `{"path": "/var/lib/aisystem/chat-attachments/..."}`. Include the returned path in the chat message so the CLI can open the file. The path persists for follow-up messages. |
 | `GET /chat/attach?sessionId=` (or `?runId=`) | A chat that is running (or ended in the last 2 minutes), streamed again: first `{"type":"edge_api_attach","runId","sessionId","startedAt","message","ended"}`, then every line of the run from its `edge_api_run`, then live until `edge_api_exit`. Closing it never stops the run. 404 when there is none. |
+| `POST /chat/approve` | `{"runId", "id", "decision": "approve"\|"deny", "reason"?}` answers a waiting approval, see [Approvals](#approvals). 404 when it is no longer waiting. |
 | `POST /chat/stop` | `{"runId"}`, `{"sessionId"}` or `{"pid"}`. Chats started by the API get SIGINT; other Claude/Codex processes SIGTERM; SIGKILL after 5 s. |
 | `GET /sessions?provider=claude[&cwd=/opt/x]` | `provider` is `claude`, `codex` or `pi`. Sessions of every folder, or of one: `id`, `title` (as the CLI shows it), `cwd`, `model`, `effort` (Codex, Pi), `updatedAt`, `processes` (open right now). |
 | `GET /sessions/<id>?provider=claude&limit=500` | Transcript: user and assistant text, tool calls and results. |
