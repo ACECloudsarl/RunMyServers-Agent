@@ -1,0 +1,36 @@
+## 1.9.2 - 2026-12-16
+- The agent now lives in its public repository, https://github.com/ACECloudsarl/RunMyServers-Agent. The installer and the update clone from there. Checkouts made from the earlier repository move over by themselves on their next update.
+- The repository was rebuilt from a clean history: the code is unchanged apart from the repository address and the removal of internal names from the test data.
+
+## 1.9.0 - 2026-12-16
+- Chat attachments: the dashboard can upload a file (up to 20 MB) to the server with `PUT /chat/attachments/<uuid>`; the file is stored under /var/lib/aisystem/chat-attachments and its path is returned, so the chat can open it.
+
+## 1.8.0 - 2026-12-15
+- Ready to be installed by anyone: the agent now updates from the public repository over HTTPS. Servers without a GitHub SSH key (every customer server) switch to it by themselves on their next update check, so they get updates too.
+- New `sudo /opt/AiMonitoring/install.sh uninstall`: removes the service, its settings, keys, certificate, data, the firewall rules it added and the checkout.
+- New README for users (install from the dashboard with one command or over SSH, by hand, remove), and a LICENSE: the code is public to read, not open source.
+
+## 1.7.0 - 2026-12-15
+- A chat that is running can be watched live again: after a page reload, a dashboard restart or switching to another AI and back, the dashboard reconnects to the running reply and shows its live progress and token counts again, instead of only the finished messages. New route `GET /v1/chat/attach?sessionId=` replays the run so far, then continues live.
+
+## 1.6.1 - 2026-12-12
+- The automatic CLI update no longer waits for every chat to end: each CLI is updated as soon as it is not in use (a Claude chat no longer holds back Codex), and at the latest after an hour.
+
+## 1.6.0 - 2026-12-12
+- Pi's DeepSeek key now comes from the dashboard with each Pi chat and is used for that chat only. It is no longer stored on the servers.
+
+## 1.5.0 - 2026-12-12
+- Updating aiSystem now also installs Claude Code, Codex and Pi on the server when one of them is missing, in the background, so Pi is ready before the first chat. The update itself does not wait for it.
+
+## 1.4.0 - 2026-12-12
+- Claude Code, Codex and Pi now stay up to date: every 6 hours the server updates any of them that is behind, once no chat is running. The dashboard can also update them right away and shows the installed and newest version of each.
+- New light AI: Pi, a minimal agent that runs on a cheap API model (DeepSeek Flash by default) for quick lookups and easy tasks. Add the DeepSeek key once on the dashboard; it is installed on a server the first time you use it there.
+
+## 1.3.0 - 2026-12-11
+- The report now says whether nginx, PM2 and Redis are installed and running, so the dashboard can flag a server when one is down.
+
+## 1.2.0 - 2026-12-11
+- New `encoder` server type: `./install.sh on encoder`.
+
+## 1.1.0
+- Run shell commands on a server from the dashboard.

@@ -1,0 +1,33 @@
+RunMyServers Agent License
+
+Copyright (c) 2026 RunMyServers.com. All rights reserved.
+
+This software (the "Agent") is published so that anyone can read and check the code that runs
+on their servers. It is not open source software.
+
+You may:
+
+  1. Read and review the source code.
+  2. Install and run the Agent, unmodified, on servers that you own or are allowed to manage,
+     only to use those servers with the RunMyServers service (https://runmyservers.com).
+
+You may not, without prior written permission from RunMyServers.com:
+
+  1. Copy, modify, merge, publish, distribute, sublicense or sell the Agent, any part of it, or
+     any work based on it.
+  2. Use the Agent, or any part of it, with any service other than RunMyServers, or to build or
+     run a product or service that competes with RunMyServers.
+  3. Remove or change this license or any copyright notice.
+
+Your use of the Agent is also subject to the RunMyServers Terms of Service
+(https://runmyservers.com/terms). These permissions end automatically if you break this
+license or those terms; you must then stop using the Agent and remove it
+(sudo /opt/AiMonitoring/install.sh uninstall).
+
+THE AGENT IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE AGENT OR THE USE OF OR OTHER DEALINGS IN THE AGENT.
+
+Questions and permission requests: support@runmyservers.com
