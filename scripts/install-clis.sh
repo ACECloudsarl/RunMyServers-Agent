@@ -8,6 +8,22 @@
 set -uo pipefail
 
 readonly DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ ${AISYSTEM_DESKTOP:-} == 1 && $EUID != 0 ]]; then
+    prefix=$AISYSTEM_CONFIG_DIR/clis
+    exec {lock_fd}>"$AISYSTEM_CONFIG_DIR/install-clis.lock"
+    flock -w 600 "$lock_fd" || exit 1
+    export PATH="$AISYSTEM_CONFIG_DIR/node/bin:$PATH"
+    for cli in "$@"; do
+        case $cli in
+            claude) package=@anthropic-ai/claude-code ;;
+            codex) package=@openai/codex ;;
+            pi) package=@earendil-works/pi-coding-agent ;;
+            *) exit 1 ;;
+        esac
+        npm install -g --prefix "$prefix" --no-fund --no-audit "$package" || exit 1
+    done
+    exit 0
+fi
 readonly NODE_BIN=/var/lib/aisystem/node/bin
 readonly CLI_PREFIX=/var/lib/aisystem/clis
 export HOME=/root

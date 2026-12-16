@@ -16,6 +16,24 @@ RunMyServers dashboard (by IP address, over HTTPS with a certificate the dashboa
 socket protected by a secret only root can read. Chats and commands run only when you start them from your dashboard.
 Details: [Access and security](#access-and-security).
 
+## Linux desktops
+
+In the dashboard choose **Desktop** and run the generated command in a terminal as the signed-in user.
+This requires a Linux systemd user session, glibc, curl, tar and access to the dashboard and nodejs.org
+over HTTPS. The agent connects out over HTTPS and reconnects after an IP change. It runs while the
+user service is active. Sleep and loss of connectivity interrupt monitoring until the computer reconnects.
+
+Desktop installs its own Node runtime under `~/.local/share/runmyservers` and starts
+`runmyservers-desktop.service`. Chat uses the desktop account with read-only tool settings.
+The first chat or login installs the selected CLI there if needed. Use `/login` for Claude or Codex,
+or set a Pi key in the dashboard. The Desktop connection supports monitoring, live chat, attachments,
+session history, reattaching and stopping a chat.
+
+Remove the desktop from the dashboard to revoke its credential. To stop the local service and disable it
+on subsequent logins, run `systemctl --user disable --now runmyservers-desktop.service`. Its unit file
+is `~/.config/systemd/user/runmyservers-desktop.service`. The private runtime, device credential and
+attachments are stored in `~/.local/share/runmyservers`.
+
 ## Install
 
 **From your dashboard (recommended).** In RunMyServers, click **+ Add Server**, then either:

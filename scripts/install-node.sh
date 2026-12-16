@@ -2,10 +2,16 @@
 # Install the agent's own Node.js and npm from the official Linux release.
 set -euo pipefail
 
-readonly STATE_DIR=/var/lib/aisystem
+if [[ ${1:-} == --desktop && $EUID != 0 ]]; then
+    readonly STATE_DIR=$HOME/.local/share/runmyservers
+    readonly LOCK=$STATE_DIR/node.lock
+else
+    (( EUID == 0 )) || { echo "Run as root." >&2; exit 1; }
+    readonly STATE_DIR=/var/lib/aisystem
+    readonly LOCK=/run/lock/aisystem-node.lock
+fi
 readonly VERSION=v24.24.0
 die() { echo "Error: $*" >&2; exit 1; }
-(( EUID == 0 )) || die "Run as root."
 
 # Match the SHA-256 values published at https://nodejs.org/dist/v24.24.0/SHASUMS256.txt.
 machine=$(uname -m)
@@ -38,7 +44,7 @@ runtime_ok() {
 }
 
 mkdir -p -m 700 "$STATE_DIR"
-exec {lock_fd}>/run/lock/aisystem-node.lock
+exec {lock_fd}>"$LOCK"
 flock -x "$lock_fd"
 if [[ $(readlink "$STATE_DIR/node") == "$release" ]] && runtime_ok "$target"; then
     exit 0

@@ -48,14 +48,16 @@ const SOCKET = process.env.AISYSTEM_SOCKET || '/run/aisystem/api.sock';
 const RESTART_FLAG = path.join(path.dirname(SOCKET), 'restart-requested');
 const SELF_DIR = __dirname;
 const HOME = os.homedir();
+const DESKTOP = process.env.AISYSTEM_DESKTOP === '1';
+const STATE_DIR = DESKTOP ? CONFIG_DIR : '/var/lib/aisystem';
 const MAX_RUN_SECONDS = 4 * 3600;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CHAT_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const CHAT_ATTACHMENT_DIR = '/var/lib/aisystem/chat-attachments';
+const CHAT_ATTACHMENT_DIR = path.join(STATE_DIR, 'chat-attachments');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CLI_DIRS = ['/root/.local/bin', '/usr/local/bin', '/usr/bin', '/bin'];
-const PRIVATE_NODE_DIR = '/var/lib/aisystem/node/bin';
-const PRIVATE_CLI_DIR = '/var/lib/aisystem/clis/bin';
+const CLI_DIRS = [DESKTOP ? path.join(HOME, '.local/bin') : '/root/.local/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+const PRIVATE_NODE_DIR = path.join(STATE_DIR, 'node/bin');
+const PRIVATE_CLI_DIR = path.join(STATE_DIR, 'clis/bin');
 const DEFAULT_CONFIG = {
     allow: ['204.168.236.110'],   // addresses served on the TCP port
     port: 9898,                   // 0 = socket only
@@ -133,7 +135,9 @@ function nvmBinDirs(home) {
 
 function agentCliDirs() {
     const homes = [HOME];
-    try { for (const user of fs.readdirSync('/home')) homes.push(path.join('/home', user)); } catch {}
+    if (!DESKTOP) {
+        try { for (const user of fs.readdirSync('/home')) homes.push(path.join('/home', user)); } catch {}
+    }
     const dirs = [...CLI_DIRS];
     for (const home of homes) {
         dirs.push(path.join(home, '.local', 'bin'), path.join(home, '.claude', 'local'),
@@ -656,13 +660,14 @@ function chatCommand({ provider, sessionId, sessionFile, model, effort, partial 
         // JSON events on stdout; the piped message is the prompt. Pi asks before resuming a
         // session from another folder, so a session is opened by its file, in its own folder.
         const args = ['--mode', 'json', '--model', model || config.piModel || PI_DEFAULT_MODEL];
+        if (DESKTOP) args.push('--tools', 'read');
         if (effort) args.push('--thinking', effort === 'ultra' ? 'max' : effort);
         if (sessionId) args.push('--session', sessionFile || sessionId);
         return { bin: findAgentCli('pi'), args };
     }
     if (provider === 'claude') {
         const args = ['-p', '--output-format', 'stream-json', '--verbose',
-            '--permission-mode', 'acceptEdits', '--allowedTools', ...CLAUDE_TOOLS];
+            ...(DESKTOP ? ['--tools', 'Read', '--allowedTools', 'Read'] : ['--permission-mode', 'acceptEdits', '--allowedTools', ...CLAUDE_TOOLS])];
         if (partial) args.push('--include-partial-messages');
         if (sessionId) args.push('--resume', sessionId);
         if (model) args.push('--model', model);
@@ -671,7 +676,10 @@ function chatCommand({ provider, sessionId, sessionFile, model, effort, partial 
     }
     const args = ['exec'];
     if (sessionId) args.push('resume');
-    args.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
+    args.push('--json');
+    if (DESKTOP) args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"');
+    else args.push('--dangerously-bypass-approvals-and-sandbox');
+    args.push('--skip-git-repo-check');
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     if (sessionId) args.push(sessionId);
@@ -752,7 +760,7 @@ async function chat(req, res) {
 
     // A missing CLI is installed right here (Claude Code and Codex together; Pi on its own), and the chat goes on.
     if (!bin) {
-        await installMissingClis(runId, event => write(JSON.stringify(event)), provider === 'pi' ? ['pi'] : ['claude', 'codex']);
+        await installMissingClis(runId, event => write(JSON.stringify(event)), DESKTOP ? [provider] : provider === 'pi' ? ['pi'] : ['claude', 'codex']);
         ({ bin, args } = chatCommand({ ...body, provider, sessionFile }));
         const status = bin ? (await authStatus())[provider] : null;
         if (!bin || !(status.loggedIn || Object.keys(headerKeys).length)) {
@@ -859,6 +867,7 @@ async function cliProcesses() {
     const list = [];
     for (const p of parsePs(ps.stdout)) {
         const record = [...runs.values()].find(r => r.child.pid === p.pid);
+        if (DESKTOP && !record) continue;
         const resumeArg = /(?:--resume|resume|--session)\s+(?:\S*_)?([0-9a-f]{8}-[0-9a-f-]{27})/i.exec(p.args)?.[1] || null;
         // Claude Code keeps a small status file per process.
         const meta = p.provider === 'claude'
@@ -891,12 +900,13 @@ function stopProcess(pid, signal) {
 async function stop(req, res) {
     const body = await readBody(req);
     const record = [...runs.values()].find(r => (body.runId && r.runId === body.runId) ||
-        (body.sessionId && r.sessionId === body.sessionId));
+        (body.sessionId && r.sessionId === body.sessionId) || (DESKTOP && body.pid && r.child.pid === Number(body.pid)));
     if (record) {
         record.child.kill('SIGINT');
         setTimeout(() => { if (runs.has(record.runId)) record.child.kill('SIGKILL'); }, 5000).unref();
         return sendJson(res, 202, { stopping: record.runId, pid: record.child.pid });
     }
+    if (DESKTOP) return sendJson(res, 404, { error: 'No matching desktop chat.' });
     // Any other Claude or Codex process, by pid or by the session it has open. Only
     // processes in the /processes list can be stopped this way.
     const processes = await cliProcesses();
@@ -1641,7 +1651,7 @@ async function startLogin(provider, res) {
     if (!bin) {
         const emit = streamResponse(res, installRunId);
         emit({ type: 'edge_api_run', runId: installRunId, provider, cwd: HOME, hostname: os.hostname(), login: true });
-        await installMissingClis(installRunId, emit);
+        await installMissingClis(installRunId, emit, DESKTOP ? [provider] : undefined);
         bin = findAgentCli(provider);
         if (!bin) {
             emit({ type: 'edge_api_exit', runId: installRunId, sessionId: null, code: null, install: 'failed' });
@@ -1789,6 +1799,7 @@ async function updateState() {
 }
 
 async function versionInfo(check) {
+    if (DESKTOP) return { version: RUNNING_VERSION, installedVersion: readVersionSync(), updateAvailable: false };
     const [commit, remote, update, dirty] = await Promise.all([
         git(['log', '-1', '--format=%h %cI %s']), remoteVersion(check), updateState(), git(['status', '--porcelain', '--untracked-files=no']),
     ]);
@@ -2237,7 +2248,13 @@ function maybeRestart() {
 
 function main() {
     loadConfig();
-    secret = fs.readFileSync(SECRET_FILE, 'utf8').trim();
+    if (DESKTOP) {
+        if (process.getuid() === 0) throw new Error('Desktop must run as a regular user.');
+        Object.assign(config, { port: 0, defaultCwd: HOME, suggestedDirs: [HOME], cliAutoUpdate: false });
+        secret = crypto.randomBytes(32).toString('hex');
+    } else {
+        secret = fs.readFileSync(SECRET_FILE, 'utf8').trim();
+    }
     if (secret.length < 32) throw new Error(`${SECRET_FILE} must hold at least 32 characters.`);
     const onRequest = (req, res) => {
         handle(req, res).catch(error => {
@@ -2262,8 +2279,14 @@ function main() {
     local.listen(SOCKET, () => {
         // A local nginx (www-data) may connect; nobody else but root.
         const group = Number(process.env.AISYSTEM_SOCKET_GID || 33);
-        fs.chownSync(SOCKET, 0, group);
-        fs.chmodSync(SOCKET, 0o660);
+        if (DESKTOP) {
+            fs.chmodSync(SOCKET, 0o600);
+            const credentials = JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'desktop.json'), 'utf8'));
+            void require('./desktop.js').connect(credentials, SOCKET, secret);
+        } else {
+            fs.chownSync(SOCKET, 0, group);
+            fs.chmodSync(SOCKET, 0o660);
+        }
         console.log(`aiSystem API listening on ${SOCKET}`);
     });
     servers.push(local);
