@@ -2252,6 +2252,10 @@ function main() {
     fs.writeFileSync(path.join(path.dirname(SOCKET), 'running.sha256'),
         crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex') + '\n');
     fs.writeFileSync(path.join(path.dirname(SOCKET), 'running.version'), `${RUNNING_VERSION || ''}\n`);
+    // Moved from /opt/AiMonitoring (before 1.9.4): the old folder can go now that this runs from the new one.
+    if (SELF_DIR === '/opt/RunMyServers-Agent' && fs.existsSync('/opt/AiMonitoring/server-api.js')) {
+        spawn('bash', [path.join(SELF_DIR, 'install.sh'), 'remove-old-folder'], { stdio: 'ignore', detached: true }).unref();
+    }
     fs.rmSync(SOCKET, { force: true });
     const local = http.createServer(onRequest);
     local.requestTimeout = 0;

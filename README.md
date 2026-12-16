@@ -33,8 +33,8 @@ Details: [Access and security](#access-and-security).
 **By hand:**
 
 ```bash
-sudo git clone https://github.com/ACECloudsarl/RunMyServers-Agent.git /opt/AiMonitoring
-sudo /opt/AiMonitoring/install.sh on
+sudo git clone https://github.com/ACECloudsarl/RunMyServers-Agent.git /opt/RunMyServers-Agent
+sudo /opt/RunMyServers-Agent/install.sh on
 ```
 
 Requirements include Linux with systemd and glibc (x86-64, ARM64, PowerPC 64 LE, or s390x), curl
@@ -44,11 +44,11 @@ has a firewall, allow TCP port 9898 from `204.168.236.110`.
 ## Remove
 
 ```bash
-sudo /opt/AiMonitoring/install.sh uninstall
+sudo /opt/RunMyServers-Agent/install.sh uninstall
 ```
 
 This stops and removes the service, its settings, keys, certificate, data, the firewall rules it
-added, and `/opt/AiMonitoring`. It also removes the agent's private Node.js runtime and npm
+added, and `/opt/RunMyServers-Agent`. It also removes the agent's private Node.js runtime and npm
 packages. Separately installed tools and their logins stay on the server. To stop the agent and
 keep its settings, run `sudo systemctl disable --now aisystem-api`.
 

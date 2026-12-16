@@ -22,7 +22,7 @@ You may not, without prior written permission from RunMyServers.com:
 Your use of the Agent is also subject to the RunMyServers Terms of Service
 (https://runmyservers.com/terms). These permissions end automatically if you break this
 license or those terms; you must then stop using the Agent and remove it
-(sudo /opt/AiMonitoring/install.sh uninstall).
+(sudo /opt/RunMyServers-Agent/install.sh uninstall).
 
 THE AGENT IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
 NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND

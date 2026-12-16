@@ -1,3 +1,6 @@
+## 1.9.4 - 2026-12-16
+- The agent now lives in /opt/RunMyServers-Agent, named like its repository. On the next update a server makes a fresh checkout there and runs from it; the old /opt/AiMonitoring folder is then removed (if it had local changes, it is kept in /var/lib/aisystem/old-AiMonitoring-<time> instead). Settings, keys and data stay where they are.
+
 ## 1.9.3 - 2026-12-16
 - The installer downloads and verifies a private copy of Node.js 24 LTS for the agent, Codex and Pi. It no longer needs a system Node.js upgrade, so an unrelated APT repository failure cannot block the Node.js setup.
 

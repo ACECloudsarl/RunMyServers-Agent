@@ -30,6 +30,9 @@ readonly RUN_DIR=/run/aisystem
 readonly BACKUP_DIR=$CONF_DIR/backups
 readonly STATE_DIR=/var/lib/aisystem
 readonly NODE=$STATE_DIR/node/bin/node
+readonly AGENT_REPO=https://github.com/ACECloudsarl/RunMyServers-Agent.git
+readonly AGENT_DIR=/opt/RunMyServers-Agent   # where the agent lives, named like its repository
+readonly OLD_DIR=/opt/AiMonitoring           # where it lived before 1.9.4
 
 die() { echo "Error: $*" >&2; exit 1; }
 require_root() { (( EUID == 0 )) || die "Run as root."; }
@@ -256,7 +259,61 @@ firewall() {
     echo "ufw: port $port allowed from ${ips[*]}"
 }
 
+# Run from the old folder /opt/AiMonitoring: make a fresh checkout in /opt/RunMyServers-Agent and let its
+# install.sh take over, so the service, hooks and updates use the new folder. The old folder is removed
+# by remove_old_folder once the service no longer runs from it. If the new folder cannot be made, this
+# run stays on the old folder and the next update tries again.
+move_to_new_folder() {
+    [[ $DIR == "$OLD_DIR" ]] || return 0
+    echo "Moving the agent from $OLD_DIR to $AGENT_DIR"
+    if [[ -d $AGENT_DIR/.git ]] && git -C "$AGENT_DIR" remote get-url origin 2>/dev/null | grep -qE 'ACECloudsarl/RunMyServers-Agent(\.git)?$'; then
+        if ! GIT_TERMINAL_PROMPT=0 timeout 120 git -C "$AGENT_DIR" fetch --quiet origin \
+                || ! git -C "$AGENT_DIR" reset --hard --quiet origin/main; then
+            echo "Could not update $AGENT_DIR; staying in $OLD_DIR for now." >&2
+            return 0
+        fi
+    elif [[ -e $AGENT_DIR ]]; then
+        echo "$AGENT_DIR exists but is not a checkout of the agent; staying in $OLD_DIR. Move it away and update again." >&2
+        return 0
+    else
+        rm -rf -- "$AGENT_DIR.tmp"
+        if ! GIT_TERMINAL_PROMPT=0 timeout 120 git clone -q "$AGENT_REPO" "$AGENT_DIR.tmp"; then
+            rm -rf -- "$AGENT_DIR.tmp"
+            echo "Could not clone $AGENT_REPO; staying in $OLD_DIR for now." >&2
+            return 0
+        fi
+        mv -T -- "$AGENT_DIR.tmp" "$AGENT_DIR"
+    fi
+    exec "$AGENT_DIR/install.sh" on "$@"
+}
+
+# Removes the old folder /opt/AiMonitoring once the service runs from /opt/RunMyServers-Agent. While a chat
+# holds back the restart, the old service still uses it; the new service runs "remove-old-folder" when it
+# starts. A clean checkout is deleted; one with local edits, untracked files or stashes is moved to
+# /var/lib/aisystem/old-AiMonitoring-<time>, so nothing is lost.
+remove_old_folder() {
+    [[ $DIR == "$AGENT_DIR" && -f $OLD_DIR/install.sh && -f $OLD_DIR/server-api.js ]] || return 0
+    local pid
+    pid=$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || echo 0)
+    if [[ ${pid:-0} != 0 ]] && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF "$OLD_DIR/"; then
+        return 0
+    fi
+    cd /
+    if [[ -z $(git -C "$OLD_DIR" status --porcelain 2>/dev/null) && -z $(git -C "$OLD_DIR" stash list 2>/dev/null) ]] \
+            && git -C "$OLD_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        rm -rf -- "$OLD_DIR"
+        echo "Removed the old folder $OLD_DIR."
+    else
+        local keep
+        keep=$STATE_DIR/old-AiMonitoring-$(date -u +%Y%m%dT%H%M%SZ)
+        mkdir -p "$STATE_DIR"
+        mv -T -- "$OLD_DIR" "$keep"
+        echo "The old folder $OLD_DIR had local changes: moved to $keep."
+    fi
+}
+
 on() {
+    move_to_new_folder "$@"
     local lock_fd unit_changed=0 port
     opt_type= opt_allow= opt_port= opt_cwd= opt_services=unset
     case ${1:-} in
@@ -324,6 +381,7 @@ on() {
     for _ in $(seq 1 20); do [[ -S $RUN_DIR/api.sock ]] && break; sleep 0.5; done
     [[ -S $RUN_DIR/api.sock ]] || die "The service did not start; see journalctl -u $SERVICE."
     firewall "$port"
+    remove_old_folder
     install_clis
     echo "aiSystem is on."
     status
@@ -415,7 +473,7 @@ uninstall() {
     fi
     rm -rf "$CONF_DIR" "$STATE_DIR" "$RUN_DIR"
     echo "aiSystem is removed: service, settings, keys and data. The dashboard can no longer reach this server."
-    if [[ $DIR == /opt/AiMonitoring ]]; then
+    if [[ $DIR == "$AGENT_DIR" || $DIR == "$OLD_DIR" ]]; then
         cd /
         rm -rf -- "$DIR"
         echo "Removed $DIR."
@@ -430,6 +488,7 @@ case ${1:-} in
     update) require_root; shift; update "$@" ;;
     off) require_root; shift; off "$@" ;;
     status) status ;;
+    remove-old-folder) require_root; exec {lock_fd}>/run/lock/aisystem-install.lock; flock -x "$lock_fd"; remove_old_folder ;;
     cli-path) cli_path "${2:?usage: install.sh cli-path claude|codex|pi}" ;;
     *) echo "Usage: sudo $0 on [main|cdn|storage|encoder|proxy|db|generic] [options] | update | off [--force] | uninstall [--force] | status" >&2; exit 2 ;;
 esac
