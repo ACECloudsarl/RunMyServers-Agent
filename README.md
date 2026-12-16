@@ -232,6 +232,8 @@ shell commands, writing and editing files, fetching web pages, MCP tools. Only r
   call does not run, and the AI is told that the operator refused it (with the reason, if given).
 - Not answered within an hour: `expired`. The chat stopped first: `cancelled`. Neither runs.
   Anything unclear (no token, the agent unreachable, input that cannot be read) is refused.
+- `POST /chat/mode {"mode": "manual"|"auto"}` changes the mode of every chat running on the server at once.
+  Going to `auto` approves the calls already waiting; going to `manual` asks again from the next call on.
 - `edge_api_run` says `"approval": "manual"` or `"auto"`, so the dashboard can check that the agent
   enforces it (agents before 1.10.0 leave it out).
 
@@ -258,6 +260,7 @@ out. (A local nginx can also serve it through the local socket, see above.)
 | `GET /exec/<runId>` | One command's state and output (`log`, the last 200 KB; `truncated`). |
 | `PUT /chat/attachments/<uuid>[.<extension>]` | Stores the binary request body as a chat attachment, up to 20 MB, and returns `{"path": "/var/lib/aisystem/chat-attachments/..."}`. Include the returned path in the chat message so the CLI can open the file. The path persists for follow-up messages. |
 | `GET /chat/attach?sessionId=` (or `?runId=`) | A chat that is running (or ended in the last 2 minutes), streamed again: first `{"type":"edge_api_attach","runId","sessionId","startedAt","message","ended"}`, then every line of the run from its `edge_api_run`, then live until `edge_api_exit`. Closing it never stops the run. 404 when there is none. |
+| `POST /chat/mode` | `{"mode": "manual"\|"auto"}`: the approval mode of every chat running on this server, now (see [Approvals](#approvals)). |
 | `POST /chat/approve` | `{"runId", "id", "decision": "approve"\|"deny", "reason"?}` answers a waiting approval, see [Approvals](#approvals). 404 when it is no longer waiting. |
 | `POST /chat/stop` | `{"runId"}`, `{"sessionId"}` or `{"pid"}`. Chats started by the API get SIGINT; other Claude/Codex processes SIGTERM; SIGKILL after 5 s. |
 | `GET /sessions?provider=claude[&cwd=/opt/x]` | `provider` is `claude`, `codex` or `pi`. Sessions of every folder, or of one: `id`, `title` (as the CLI shows it), `cwd`, `model`, `effort` (Codex, Pi), `updatedAt`, `processes` (open right now). |

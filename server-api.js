@@ -23,6 +23,7 @@
 //                                         -> the CLI's newline-delimited JSON events, streamed
 //   GET  /v1/chat/attach?runId=|sessionId= a running chat's stream again: everything so far, then live
 //   POST /v1/chat/stop                    {runId}, {sessionId} or {pid}
+//   POST /v1/chat/mode                    {mode: manual|auto} the approval mode of every chat running here, now
 //   POST /v1/chat/approve                 {runId, id, decision: approve|deny, reason?} answers an approval
 //                                         asked in a chat started with approval "manual" (see Approvals)
 //   GET  /v1/sessions?provider=claude[&cwd=/opt/x]   all sessions, or one folder's
@@ -662,21 +663,22 @@ const APPROVAL_HOOK = path.join(SELF_DIR, 'scripts', 'approval-hook.js');
 const APPROVAL_PI = path.join(SELF_DIR, 'scripts', 'approval-pi.js');
 const approvalHookCommand = () => `${JSON.stringify(process.execPath)} ${JSON.stringify(APPROVAL_HOOK)}`;
 
-function chatCommand({ provider, sessionId, sessionFile, model, effort, partial, approval }) {
-    const manual = approval === 'manual';
+function chatCommand({ provider, sessionId, sessionFile, model, effort, partial }) {
+    // The approval hook is always installed: whether a tool call waits is decided per call from the run's
+    // current mode (POST /v1/chat/mode changes it for runs already going), so Auto and Manual both work mid-run.
     if (provider === 'pi') {
         // JSON events on stdout; the piped message is the prompt. Pi asks before resuming a
         // session from another folder, so a session is opened by its file, in its own folder.
         const args = ['--mode', 'json', '--model', model || config.piModel || PI_DEFAULT_MODEL];
         if (effort) args.push('--thinking', effort === 'ultra' ? 'max' : effort);
         if (sessionId) args.push('--session', sessionFile || sessionId);
-        if (manual) args.push('--extension', APPROVAL_PI);
+        args.push('--extension', APPROVAL_PI);
         return { bin: findAgentCli('pi'), args };
     }
     if (provider === 'claude') {
         const args = ['-p', '--output-format', 'stream-json', '--verbose',
             '--permission-mode', 'acceptEdits', '--allowedTools', ...CLAUDE_TOOLS];
-        if (manual) {
+        {
             args.push('--settings', JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*',
                 hooks: [{ type: 'command', command: approvalHookCommand(), timeout: MAX_RUN_SECONDS }] }] } }));
         }
@@ -689,7 +691,7 @@ function chatCommand({ provider, sessionId, sessionFile, model, effort, partial,
     const args = ['exec'];
     if (sessionId) args.push('resume');
     args.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
-    if (manual) { // a hook given on the command line is not "trusted" by Codex until this flag says so
+    { // a hook given on the command line is not "trusted" by Codex until this flag says so
         args.push('--dangerously-bypass-hook-trust', '-c',
             `hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command='${approvalHookCommand()}',timeout=${MAX_RUN_SECONDS}}]}]`);
     }
@@ -799,9 +801,9 @@ async function chat(req, res) {
     if (provider === 'codex' && openaiKey) Object.assign(env, { OPENAI_API_KEY: String(openaiKey), CODEX_API_KEY: String(openaiKey) });
     if (provider === 'pi') Object.assign(env, piKeyEnv(), headerKeys);
     // the hook finds its chat by this token; without it every tool call is refused
-    const approvalToken = approval === 'manual' ? crypto.randomBytes(32).toString('hex') : null;
+    const approvalToken = crypto.randomBytes(32).toString('hex');
     delete env.AISYSTEM_APPROVAL;
-    if (approvalToken) Object.assign(env, { AISYSTEM_APPROVAL: approvalToken, AISYSTEM_APPROVAL_SOCKET: APPROVAL_SOCKET });
+    Object.assign(env, { AISYSTEM_APPROVAL: approvalToken, AISYSTEM_APPROVAL_SOCKET: APPROVAL_SOCKET });
 
     const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     child.stdin.on('error', () => {});
@@ -809,7 +811,7 @@ async function chat(req, res) {
     const record = { runId, provider, cwd, sessionId: body.sessionId || null, startedAt, child, buf,
         message: String(body.message).slice(0, MAX_ATTACH_MESSAGE), approval, approvals: new Map() };
     runs.set(runId, record);
-    if (approvalToken) approvalRuns.set(approvalToken, record);
+    approvalRuns.set(approvalToken, record);
     const timer = setTimeout(() => child.kill('SIGTERM'), MAX_RUN_SECONDS * 1000);
 
     let stderr = '';
@@ -824,7 +826,7 @@ async function chat(req, res) {
     child.on('close', (code, signal) => {
         clearTimeout(timer);
         runs.delete(runId);
-        if (approvalToken) approvalRuns.delete(approvalToken);
+        approvalRuns.delete(approvalToken);
         for (const id of [...record.approvals.keys()]) decideApproval(record, id, 'cancelled');
         write(JSON.stringify({ type: 'edge_api_exit', runId, sessionId: record.sessionId, code, signal,
             stderr: code === 0 ? undefined : stderr.trim() || undefined }));
@@ -922,7 +924,8 @@ function requestApproval(request, socket) {
         return answerHook(socket, false, 'This tool call is not part of a chat started from RunMyServers, so it cannot be approved.');
     }
     const call = describeToolCall(request.tool, request.input);
-    if (!call) return answerHook(socket, true);
+    if (!call || record.approval === 'auto') return answerHook(socket, true); // Auto: nothing to ask
+
     const id = crypto.randomUUID();
     const timer = setTimeout(() => decideApproval(record, id, 'expired'), APPROVAL_WAIT_MS);
     timer.unref();
@@ -956,6 +959,21 @@ function startApprovalServer() {
     });
     server.on('error', error => { process.umask(oldMask); console.error(`Approval socket: ${error.message}`); });
     return server;
+}
+
+// POST /chat/mode {mode: "manual"|"auto"}: the mode of every chat running on this server now. Going to Auto
+// approves the calls already waiting (the operator asked for no more questions); Manual asks from the next call on.
+async function setApprovalMode(req, res) {
+    const body = await readBody(req);
+    if (!['manual', 'auto'].includes(body.mode)) return sendJson(res, 400, { error: 'mode must be "manual" or "auto".' });
+    let runsChanged = 0, approved = 0;
+    for (const record of approvalRuns.values()) {
+        if (record.buf.ended) continue;
+        runsChanged++;
+        record.approval = body.mode;
+        if (body.mode === 'auto') for (const id of [...record.approvals.keys()]) if (decideApproval(record, id, 'approved')) approved++;
+    }
+    sendJson(res, 200, { mode: body.mode, runs: runsChanged, approved });
 }
 
 // POST /chat/approve {runId, id, decision: "approve"|"deny", reason?}
@@ -2363,6 +2381,7 @@ async function handle(req, res) {
     }
     if (req.method === 'POST' && route === '/chat/stop') return stop(req, res);
     if (req.method === 'POST' && route === '/chat/approve') return approve(req, res);
+    if (req.method === 'POST' && route === '/chat/mode') return setApprovalMode(req, res);
     if (req.method === 'POST' && route === '/exec') return startExec(req, res);
     if (req.method === 'POST' && route === '/exec/stop') return stopExec(req, res);
     if (req.method === 'GET' && route === '/exec') { // recent commands, newest first

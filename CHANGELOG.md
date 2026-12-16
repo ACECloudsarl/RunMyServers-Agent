@@ -1,3 +1,6 @@
+## 1.10.2 - 2026-12-16
+- The approval mode now applies to chats that are already running. POST /v1/chat/mode {"mode": "manual" | "auto"} changes every chat running on this server at once: switching to Auto approves the calls already waiting and runs the rest without asking; switching to Manual asks again from the next call on. Every chat has the approval hook now, so a chat started in Auto can be switched to Manual.
+
 ## 1.10.1 - 2026-12-16
 - Codex usage is read correctly again. Newer Codex versions log a second limits record with no figures (limit "premium") after the real one; the agent now skips it and reports the real 5-hour and weekly numbers.
 

@@ -29,8 +29,9 @@ test('chat commands', () => {
     assert.ok(!claude.args.includes('hi'), 'the message goes to stdin');
     assert.deepEqual(claude.args.slice(-2), ['--resume', '6961ef65-e575-437a-b21f-9126d0e625a0']);
     const codex = api.chatCommand({ provider: 'codex', message: 'hi', sessionId: '01a24c41-424f-7a80-9fdd-5d94af5232cd' });
-    assert.deepEqual(codex.args, ['exec', 'resume', '--json', '--dangerously-bypass-approvals-and-sandbox',
-        '--skip-git-repo-check', '01a24c41-424f-7a80-9fdd-5d94af5232cd', '-']);
+    assert.deepEqual(codex.args.slice(0, 9), ['exec', 'resume', '--json', '--dangerously-bypass-approvals-and-sandbox',
+        '--skip-git-repo-check', '--dangerously-bypass-hook-trust', '-c', codex.args[7], codex.args[8]]);
+    assert.deepEqual(codex.args.slice(-2), ['01a24c41-424f-7a80-9fdd-5d94af5232cd', '-']);
 });
 
 test('manual approval adds the approval hook to every CLI', () => {
@@ -43,9 +44,9 @@ test('manual approval adds the approval hook to every CLI', () => {
     assert.match(codex[codex.indexOf('-c') + 1], /^hooks\.PreToolUse=\[\{matcher="\*",hooks=\[\{type="command",command='.*approval-hook\.js"'/);
     const pi = api.chatCommand({ provider: 'pi', approval: 'manual' }).args;
     assert.match(pi[pi.indexOf('--extension') + 1], /scripts\/approval-pi\.js$/);
+    // the hook is always there: the mode is decided per tool call, so a running chat can switch
     for (const provider of ['claude', 'codex', 'pi']) {
-        const auto = api.chatCommand({ provider, approval: 'auto' }).args.join(' ');
-        assert.doesNotMatch(auto, /approval-|--settings|hook-trust/);
+        assert.match(api.chatCommand({ provider }).args.join(' '), /approval-/);
     }
     assert.match(api.validateChat({ message: 'hi', approval: 'sometimes' }), /approval/);
     assert.equal(api.validateChat({ message: 'hi', approval: 'manual' }), null);
@@ -265,11 +266,11 @@ test('unit state: missing, stopped and running services', () => {
 
 test('pi chat commands', () => {
     const fresh = api.chatCommand({ provider: 'pi', message: 'hi' });
-    assert.deepEqual(fresh.args, ['--mode', 'json', '--model', 'deepseek/deepseek-flash']);
+    assert.deepEqual(fresh.args, ['--mode', 'json', '--model', 'deepseek/deepseek-flash', '--extension', fresh.args[5]]);
     assert.ok(!fresh.args.includes('hi'), 'the message goes to stdin');
     const resumed = api.chatCommand({ provider: 'pi', message: 'hi', model: 'deepseek/deepseek-v4-pro', effort: 'low',
         sessionId: '01a26803-0614-72d0-9c7b-92a62fe94f77', sessionFile: '/root/.pi/agent/sessions/--opt--/t_01a26803-0614-72d0-9c7b-92a62fe94f77.jsonl' });
-    assert.deepEqual(resumed.args.slice(2), ['--model', 'deepseek/deepseek-v4-pro', '--thinking', 'low', '--session', '/root/.pi/agent/sessions/--opt--/t_01a26803-0614-72d0-9c7b-92a62fe94f77.jsonl']);
+    assert.deepEqual(resumed.args.slice(2, 8), ['--model', 'deepseek/deepseek-v4-pro', '--thinking', 'low', '--session', '/root/.pi/agent/sessions/--opt--/t_01a26803-0614-72d0-9c7b-92a62fe94f77.jsonl']);
     assert.equal(api.validateChat({ provider: 'pi', message: 'x', model: 'deepseek/deepseek-flash', effort: 'off' }), null);
     assert.match(api.validateChat({ provider: 'gemini', message: 'x' }), /provider/);
     assert.equal(api.sessionIdFromEvent('pi', { type: 'session', version: 3, id: '01a26803-0614-72d0-9c7b-92a62fe94f77', cwd: '/opt' }), '01a26803-0614-72d0-9c7b-92a62fe94f77');
