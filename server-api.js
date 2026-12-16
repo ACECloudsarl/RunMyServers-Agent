@@ -1541,7 +1541,8 @@ async function codexUsage() {
                 let event;
                 try { event = JSON.parse(line); } catch { continue; }
                 const limits = event.payload?.rate_limits;
-                if (!limits) continue;
+                // Codex also logs other limit ids (e.g. "premium") with no windows right after the real one: skip those
+                if (!limits || (!limits.primary && !limits.secondary)) continue;
                 return { available: true, ...parseCodexRateLimits(limits), checkedAt: event.timestamp || stat.mtime.toISOString(), source: 'last Codex run' };
             }
         } finally {

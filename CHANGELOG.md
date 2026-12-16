@@ -1,3 +1,6 @@
+## 1.10.1 - 2026-12-16
+- Codex usage is read correctly again. Newer Codex versions log a second limits record with no figures (limit "premium") after the real one; the agent now skips it and reports the real 5-hour and weekly numbers.
+
 ## 1.10.0 - 2026-12-16
 - Approvals: a chat can now ask before every command or file change. Started with approval "manual" (the dashboard's new default), Claude Code, Codex and Pi stop before each command, file write or edit, web fetch or MCP tool, and show the exact command or change in the chat. Nothing runs until you approve it; a denied step is skipped and the AI is told you refused it. Reading files and searching still run without asking. Unanswered approvals are denied after an hour, and stopping the chat cancels them.
 - New route POST /v1/chat/approve to answer an approval.
