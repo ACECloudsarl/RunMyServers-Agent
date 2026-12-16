@@ -264,6 +264,22 @@ test('unit state: missing, stopped and running services', () => {
     assert.deepEqual(api.parseUnitState('LoadState=loaded\nActiveState=active\n'), { installed: true, up: true });
 });
 
+test('service families: failed or enabled-but-stopped units are down, disabled ones are not', () => {
+    const units = api.parseUnitList([
+        'Id=php8.3-fpm.service\nLoadState=loaded\nActiveState=inactive\nUnitFileState=enabled',
+        'Id=apache2.service\nLoadState=loaded\nActiveState=inactive\nUnitFileState=disabled',
+        'Id=mysql.service\nLoadState=masked\nActiveState=inactive\nUnitFileState=masked',
+        'Id=postgresql@16-main.service\nLoadState=loaded\nActiveState=failed\nUnitFileState=enabled-runtime',
+        'Id=mariadb.service\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled',
+    ].join('\n\n'));
+    assert.deepEqual(units.map(u => u.unit), ['php8.3-fpm.service', 'apache2.service', 'postgresql@16-main.service', 'mariadb.service']);
+    assert.equal(api.familyState([units[0]]).up, false, 'enabled but stopped');
+    assert.deepEqual(api.familyState([units[1]]), { installed: true, up: true, units: [units[1]] }, 'switched off on purpose');
+    assert.equal(api.familyState([units[2]]).up, false, 'failed');
+    assert.equal(api.familyState([units[3]]).up, true);
+    assert.deepEqual(api.familyState([]), { installed: false, up: true, units: [] });
+});
+
 test('pi chat commands', () => {
     const fresh = api.chatCommand({ provider: 'pi', message: 'hi' });
     assert.deepEqual(fresh.args, ['--mode', 'json', '--model', 'deepseek/deepseek-flash', '--extension', fresh.args[5]]);

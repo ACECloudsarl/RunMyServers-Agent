@@ -413,12 +413,54 @@ function parseUnitState(text) {
 
 const unitState = async unit => parseUnitState((await run('systemctl', ['show', '-p', 'LoadState', '-p', 'ActiveState', unit])).stdout);
 
+// More services the dashboard's Watch mode rules can wake on, by family. Patterns match unit files
+// (list-unit-files) and loaded instances (list-units, e.g. postgresql@16-main.service).
+const SERVICE_FAMILIES = {
+    apache: ['apache2.service', 'httpd.service'],
+    mysql: ['mysql.service', 'mariadb.service', 'mysqld.service'],
+    postgresql: ['postgresql.service', 'postgresql@*.service', 'postgresql-*.service'],
+    phpfpm: ['php*-fpm.service', 'php-fpm.service'],
+};
+const ENABLED_STATES = new Set(['enabled', 'enabled-runtime', 'indirect', 'generated', 'linked', 'linked-runtime', 'alias']);
+
+// `systemctl show -p Id -p LoadState -p ActiveState -p UnitFileState a b …`: one block per unit, blank line between.
+function parseUnitList(text) {
+    return (text || '').split(/\n\s*\n/).map(block => {
+        const value = key => new RegExp(`^${key}=(.*)$`, 'm').exec(block)?.[1] ?? '';
+        const unit = value('Id');
+        if (!unit || value('LoadState') !== 'loaded') return null; // not-found or masked: nothing to be down
+        const active = value('ActiveState');
+        return { unit, running: ['active', 'reloading', 'activating'].includes(active), failed: active === 'failed', enabled: ENABLED_STATES.has(value('UnitFileState')) };
+    }).filter(Boolean);
+}
+
+// A family is down when one of its units failed, or starts at boot but is not running. A unit that is
+// switched off on purpose (disabled and stopped) is not a problem.
+function familyState(units) {
+    return { installed: units.length > 0, up: !units.some(u => u.failed || (u.enabled && !u.running)), units };
+}
+
+async function serviceFamilies() {
+    const patterns = Object.values(SERVICE_FAMILIES).flat();
+    const [files, loaded] = await Promise.all([
+        run('systemctl', ['list-unit-files', '--type=service', '--no-legend', '--plain', '--no-pager', ...patterns]),
+        run('systemctl', ['list-units', '--all', '--type=service', '--no-legend', '--plain', '--no-pager', ...patterns]),
+    ]);
+    const names = [...new Set([files.stdout, loaded.stdout].join('\n').split('\n').map(l => l.trim().split(/\s+/)[0])
+        .filter(n => n && n.endsWith('.service') && !n.endsWith('@.service')))].slice(0, 60);
+    const units = names.length ? parseUnitList((await run('systemctl', ['show', '-p', 'Id', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', ...names])).stdout) : [];
+    const match = (unit, pattern) => new RegExp('^' + pattern.replace(/[.]/g, '\\.').replace(/\*/g, '.*') + '$').test(unit);
+    return Object.fromEntries(Object.entries(SERVICE_FAMILIES).map(([id, list]) =>
+        [id, familyState(units.filter(u => list.some(p => match(u.unit, p))))]));
+}
+
 // The services the homepage watches. `installed: false` means there is nothing to be down.
 async function serviceChecks() {
     const pm2Home = process.env.PM2_HOME || path.join(HOME, '.pm2');
-    const [nginx, redisServer, redis, pm2Unit, pm2Up] = await Promise.all([
+    const [nginx, redisServer, redis, pm2Unit, pm2Up, families] = await Promise.all([
         unitState('nginx.service'), unitState('redis-server.service'), unitState('redis.service'),
         unitState(`pm2-${os.userInfo().username}.service`), pm2Listening(path.join(pm2Home, 'rpc.sock')),
+        serviceFamilies().catch(() => ({})),
     ]);
     // PM2 counts as installed once it has been used (a home folder) or set to start at boot.
     const pm2Cli = findPm2();
@@ -426,6 +468,7 @@ async function serviceChecks() {
         nginx,
         pm2: { installed: pm2Up || pm2Unit.installed || Boolean(pm2Cli && fs.existsSync(pm2Home)), up: pm2Up },
         redis: { installed: redisServer.installed || redis.installed, up: redisServer.up || redis.up },
+        ...families,
     };
 }
 
@@ -2484,5 +2527,5 @@ if (require.main === module) main();
 module.exports = { createRunBuffer, parseStubStatus, parseCacheZones, parseDiskStats, parseNetDev, parseProcStat, chatCommand, validateChat, claudeProjectDir, sessionIdFromEvent, parseClaudeUsage, parseCodexRateLimits,
     claudeSessionInfo, codexSessionInfo, parsePs, mergeReport, normalizeIp, listDirs, pm2Logs,
     loginHints, isLoginCode, validateAuthBody, stripAnsi, agentCliDirs, findAgentCli, compareVersions,
-    validateExec, execUnitArgs, readLogLines, parseUnitState, serviceChecks,
+    validateExec, execUnitArgs, readLogLines, parseUnitState, serviceChecks, parseUnitList, familyState,
     piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall };
