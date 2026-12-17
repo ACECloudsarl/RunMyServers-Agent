@@ -113,6 +113,12 @@ status() {
 cli_path() {
     # The same places the service looks (server-api.js findAgentCli), so an existing install is reused.
     local name=$1 dir found= home
+    if [[ $name == deepseek ]]; then
+        found=$STATE_DIR/deepseek-cli/node_modules/.bin/dsh
+        [[ -x $found ]] || return 1
+        printf '%s\n' "$found"
+        return 0
+    fi
     if [[ -r $CONFIG ]]; then
         found=$(agent_node -e '
             const c = require(process.argv[1]);
@@ -489,6 +495,6 @@ case ${1:-} in
     off) require_root; shift; off "$@" ;;
     status) status ;;
     remove-old-folder) require_root; exec {lock_fd}>/run/lock/aisystem-install.lock; flock -x "$lock_fd"; remove_old_folder ;;
-    cli-path) cli_path "${2:?usage: install.sh cli-path claude|codex|pi}" ;;
+    cli-path) cli_path "${2:?usage: install.sh cli-path claude|codex|pi|deepseek}" ;;
     *) echo "Usage: sudo $0 on [main|cdn|storage|encoder|proxy|db|generic] [options] | update | off [--force] | uninstall [--force] | status" >&2; exit 2 ;;
 esac

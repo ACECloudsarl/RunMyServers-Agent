@@ -1,0 +1,12 @@
+- id: session-log-deepseek
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: tool-cordis
+  disabled: true
+- insert:
+    - id: runmyservers-approvals
+      name: ./approval-deepseek.mjs
+      inject: [tools, planMode]

@@ -144,6 +144,15 @@ Known providers: `deepseek`, `openrouter`, `openai`, `anthropic`, `gemini`, `gro
 see them). Optionally a server can keep its own keys (`POST /v1/auth {"apiKeys": {"deepseek": "sk-..."}}`,
 root-only in `/etc/aisystem/auth.json`); a header key wins. `/login` for Pi only explains this.
 
+**DeepSeek Harness.** Choose `provider: "deepseek"` and `model: "deepseek-flash"` or
+`"deepseek-v4-pro"`. It shares the dashboard's DeepSeek API key with Pi. The first chat installs the
+pinned Harness SDK. The agent stores sessions locally, disables the Harness session-log upload, and
+routes tool approval through the same RunMyServers controls. Flash accepts screenshots. The full SDK
+supports `/plan`, `/goal`, subagent activity and task lists. Interactive chats can receive
+`edge_api_question` events. `POST /chat/question` takes the event's `runId` and `id`, plus `answers`
+with one `{id, selected, custom?}` per question, or `cancelled: true`. `POST /chat/goal/pause` takes the
+active chat's `runId`.
+
 **`/login` in a chat.** A chat message that is exactly `/login` (nothing else; the
 `provider` field picks Claude or Codex) runs the CLI's own login on that server. The
 stream carries `{"type":"edge_api_login","provider","state",...}` events:

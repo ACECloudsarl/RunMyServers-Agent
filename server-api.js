@@ -85,8 +85,12 @@ function loadConfig() {
 // Claude Code tools that run without asking: the API has no one to ask.
 // The agent CLIs: Claude Code and Codex for real work, Pi (a minimal harness on a cheap
 // API model such as DeepSeek Flash) for quick lookups and easy tasks.
-const PROVIDERS = ['claude', 'codex', 'pi'];
-const CLI_NAMES = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi' };
+const PROVIDERS = ['claude', 'codex', 'pi', 'deepseek'];
+const DEEPSEEK_INSTALL = '/var/lib/aisystem/deepseek-cli';
+const DEEPSEEK_HOME = '/var/lib/aisystem/deepseek-harness';
+const DEEPSEEK_TRANSCRIPTS = path.join(DEEPSEEK_HOME, 'transcripts');
+const DEEPSEEK_MODELS = { 'deepseek-flash': 'DeepSeek Flash', 'deepseek-v4-pro': 'DeepSeek Pro' };
+const CLI_NAMES = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', deepseek: 'DeepSeek Harness' };
 const CLI_PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', pi: '@earendil-works/pi-coding-agent' };
 const PI_DEFAULT_MODEL = 'deepseek/deepseek-flash';
 const CLAUDE_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'WebFetch', 'WebSearch',
@@ -165,6 +169,7 @@ function loginShellLookup(name) {
 }
 
 function findAgentCli(name) {
+    if (name === 'deepseek') return findCli('dsh', [path.join(DEEPSEEK_INSTALL, 'node_modules', '.bin')]);
     const forced = config.cliPaths?.[name];
     if (forced) return findCli(path.basename(forced), [path.dirname(forced)]);
     const hit = agentCliCache.get(name);
@@ -745,9 +750,143 @@ function chatCommand({ provider, sessionId, sessionFile, model, effort, partial 
     return { bin: findAgentCli('codex'), args };
 }
 
+function deepseekScreenshots(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.slice(0, 8).filter(entry =>
+        typeof entry?.name === 'string' && /\.(png|jpe?g|gif|webp)$/i.test(entry.name) &&
+        typeof entry.path === 'string' && path.dirname(entry.path) === CHAT_ATTACHMENT_DIR &&
+        /^[0-9a-f-]{36}\.(png|jpe?g|gif|webp)$/i.test(path.basename(entry.path)));
+}
+
+const deepseekTranscript = id => path.join(DEEPSEEK_TRANSCRIPTS, `${id}.jsonl`);
+async function openDeepSeekTranscript(id, { cwd, model, effort, message }) {
+    const file = deepseekTranscript(id);
+    if (!(await fsp.stat(file).catch(() => null))) {
+        await fsp.writeFile(file, JSON.stringify({ type: 'session', id, cwd, title: cleanTitle(message.split('\n\n<runmyservers-chat-attachments>')[0]) }) + '\n', { mode: 0o600, flag: 'wx' });
+    }
+    await appendDeepSeek(id, { type: 'selection', model, effort });
+    await appendDeepSeek(id, { role: 'user', type: 'text', text: message });
+}
+
+function appendDeepSeek(id, message) {
+    return fsp.appendFile(deepseekTranscript(id), JSON.stringify({ at: new Date().toISOString(), ...message }) + '\n');
+}
+
+async function saveDeepSeekEvent(id, event) {
+    if (event.type === 'message_end') {
+        for (const block of event.message.content) {
+            if (block.type === 'text' && block.text) await appendDeepSeek(id, { role: 'assistant', type: 'text', text: block.text });
+            if (block.type === 'toolCall') await appendDeepSeek(id, { role: 'assistant', type: 'tool_use', id: block.id, name: block.name, input: block.arguments });
+        }
+    } else if (event.type === 'tool_execution_end') {
+        await appendDeepSeek(id, { role: 'tool', type: 'tool_result', id: event.toolCallId, isError: event.isError, output: textOf(event.result.content).slice(0, 20000) });
+    } else if (event.type === 'edge_api_progress' || event.type === 'edge_api_question') {
+        await appendDeepSeek(id, { type: event.type === 'edge_api_progress' ? 'progress' : 'question', event });
+    } else if (event.type === 'error') {
+        await appendDeepSeek(id, { role: 'assistant', type: 'error', text: event.message });
+    }
+}
+
+async function findDeepSeekSession(id) {
+    const file = deepseekTranscript(id);
+    const stat = await fsp.stat(file).catch(() => null);
+    if (!stat) return null;
+    const info = await cachedSessionInfo(file, stat, entries => {
+        const info = {};
+        for (const entry of entries) {
+            if (entry.type === 'session') Object.assign(info, { id: entry.id, cwd: entry.cwd, title: entry.title });
+            if (entry.type === 'selection') Object.assign(info, { model: entry.model, effort: entry.effort });
+        }
+        return info;
+    });
+    return { ...info, updatedAt: stat.mtime.toISOString(), sizeBytes: stat.size };
+}
+
+async function listDeepSeekSessions(cwd) {
+    const files = await fsp.readdir(DEEPSEEK_TRANSCRIPTS).catch(() => []);
+    const sessions = await Promise.all(files.filter(file => file.endsWith('.jsonl') && UUID_RE.test(file.slice(0, -6)))
+        .map(file => findDeepSeekSession(file.slice(0, -6))));
+    return sessions.filter(session => session?.id && (!cwd || session.cwd === cwd)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+async function readDeepSeekMessages(id, limit) {
+    const file = deepseekTranscript(id);
+    if (!await fsp.stat(file).catch(() => null)) return null;
+    const messages = [];
+    for await (const entry of jsonLines(file)) {
+        if (entry.type === 'session' || entry.type === 'selection') continue;
+        if (entry.type === 'question' && entry.event.state !== 'pending') {
+            const pending = messages.find(message => message.type === 'question' && message.event.id === entry.event.id);
+            if (pending) Object.assign(pending.event, entry.event);
+            continue;
+        }
+        messages.push(entry);
+        if (messages.length > limit) messages.shift();
+    }
+    const running = [...runs.values()].find(record => record.sessionId === id);
+    for (const message of messages) {
+        if (message.type === 'question' && message.event.state === 'pending' && !running?.questions?.has(message.event.id)) {
+            message.event.state = 'cancelled';
+        }
+    }
+    return messages;
+}
+
+function finishDeepSeekQuestion(record, id, result, state) {
+    const pending = record.questions.get(id);
+    if (!pending) return false;
+    record.questions.delete(id);
+    clearTimeout(pending.timer);
+    if (record.child.connected) record.child.send({ type: 'question-answer', id, result }, () => {});
+    const event = { type: 'edge_api_question', runId: record.runId, id, state };
+    record.saveDeepSeek?.(event);
+    record.buf.push(JSON.stringify(event));
+    return true;
+}
+
+function receiveDeepSeekQuestion(record, event) {
+    if (event.type === 'question-cancelled') return finishDeepSeekQuestion(record, event.id, { cancelled: true }, 'cancelled');
+    if (event.type !== 'question' || typeof event.id !== 'string' || !Array.isArray(event.questions) || record.questions.has(event.id)) return;
+    const timer = setTimeout(() => finishDeepSeekQuestion(record, event.id, { cancelled: true }, 'expired'), APPROVAL_WAIT_MS);
+    timer.unref();
+    record.questions.set(event.id, { questions: event.questions, timer });
+    const question = { type: 'edge_api_question', runId: record.runId, id: event.id, state: 'pending', questions: event.questions };
+    record.saveDeepSeek?.(question);
+    record.buf.push(JSON.stringify(question));
+}
+
+async function answerDeepSeekQuestion(req, res) {
+    const body = await readBody(req);
+    const record = runs.get(body.runId);
+    const pending = record?.questions?.get(body.id);
+    if (!pending) return sendJson(res, 404, { error: 'This question is no longer waiting for an answer.' });
+    if (body.cancelled === true) {
+        finishDeepSeekQuestion(record, body.id, { cancelled: true }, 'cancelled');
+        return sendJson(res, 200, { state: 'cancelled' });
+    }
+    const answers = body.answers;
+    if (!Array.isArray(answers) || answers.length !== pending.questions.length) {
+        return sendJson(res, 400, { error: 'Answer every question.' });
+    }
+    const result = [];
+    for (const q of pending.questions) {
+        const item = answers.find(answer => answer?.id === q.id);
+        const selected = item?.selected;
+        const custom = typeof item?.custom === 'string' ? item.custom.trim() : '';
+        const fixed = q.intent?.kind === 'plan-review' || q.intent?.kind === 'approval';
+        if (!Array.isArray(selected) || new Set(selected).size !== selected.length || selected.some(value => !q.options?.some(option => option.label === value)) ||
+            (!q.multiSelect && selected.length + Number(!!custom) !== 1) || (!selected.length && !custom) || custom.length > 4000 || (fixed && custom)) {
+            return sendJson(res, 400, { error: 'Choose a valid answer for each question.' });
+        }
+        result.push({ id: q.id, selected, ...(custom && { custom }) });
+    }
+    finishDeepSeekQuestion(record, body.id, { answers: result }, 'answered');
+    return sendJson(res, 200, { state: 'answered' });
+}
+
 function validateChat(body) {
     const provider = body.provider || 'claude';
-    if (!PROVIDERS.includes(provider)) return 'provider must be "claude", "codex" or "pi".';
+    if (!PROVIDERS.includes(provider)) return `provider must be one of ${PROVIDERS.join(', ')}.`;
     if (typeof body.message !== 'string' || !body.message.trim()) return 'message is required.';
     if (body.sessionId !== undefined && !(typeof body.sessionId === 'string' && UUID_RE.test(body.sessionId))) {
         return 'sessionId must be a session UUID.';
@@ -755,6 +894,7 @@ function validateChat(body) {
     if (body.model !== undefined && !(typeof body.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,119}$/.test(body.model))) {
         return 'model is not a valid model name.';
     }
+    if (provider === 'deepseek' && body.model && !Object.hasOwn(DEEPSEEK_MODELS, body.model)) return 'Choose DeepSeek Flash or DeepSeek Pro.';
     if (body.effort !== undefined && !EFFORTS.includes(body.effort)) return `effort must be one of ${EFFORTS.join(', ')}.`;
     if (body.approval !== undefined && !['manual', 'auto'].includes(body.approval)) return 'approval must be "manual" or "auto".';
     if (body.cwd !== undefined && !(typeof body.cwd === 'string' && path.isAbsolute(body.cwd))) {
@@ -764,7 +904,7 @@ function validateChat(body) {
 }
 
 function sessionIdFromEvent(provider, event) {
-    if (provider === 'pi') return event.type === 'session' && typeof event.id === 'string' && UUID_RE.test(event.id) ? event.id : null;
+    if (provider === 'pi' || provider === 'deepseek') return event.type === 'session' && typeof event.id === 'string' && UUID_RE.test(event.id) ? event.id : null;
     if (provider === 'claude') return typeof event.session_id === 'string' ? event.session_id : null;
     for (const key of ['thread_id', 'session_id', 'conversation_id']) {
         if (typeof event[key] === 'string' && UUID_RE.test(event[key])) return event[key];
@@ -772,8 +912,18 @@ function sessionIdFromEvent(provider, event) {
     return null;
 }
 
+const startingDeepSeekSessions = new Set();
 async function chat(req, res) {
     const body = await readBody(req);
+    const existing = body.provider === 'deepseek' && body.sessionId;
+    if (!existing) return runChat(req, res, body);
+    if (startingDeepSeekSessions.has(existing)) return sendJson(res, 409, { error: 'This DeepSeek session is already starting a message.' });
+    startingDeepSeekSessions.add(existing);
+    try { return await runChat(req, res, body); }
+    finally { startingDeepSeekSessions.delete(existing); }
+}
+
+async function runChat(req, res, body) {
     const problem = validateChat(body);
     if (problem) return sendJson(res, 400, { error: problem });
     const provider = body.provider || 'claude';
@@ -783,8 +933,12 @@ async function chat(req, res) {
     if (pending?.waitingForCode && isLoginCode(body.message)) return sendLoginCode(pending, body.message, res);
     // A Claude session can only be resumed from the folder it was started in.
     let cwd = body.cwd || config.defaultCwd;
-    let sessionFile = null;
-    if (body.sessionId && provider === 'pi') {
+    let sessionFile = null, deepseekSession;
+    if (body.sessionId && provider === 'deepseek') {
+        deepseekSession = await findDeepSeekSession(body.sessionId);
+        if (!deepseekSession) return sendJson(res, 404, { error: 'No DeepSeek Harness session with that id on this server.' });
+        cwd = deepseekSession.cwd;
+    } else if (body.sessionId && provider === 'pi') {
         const session = await findPiSession(body.sessionId);
         if (!session) return sendJson(res, 404, { error: 'No Pi session with that id on this server.' });
         sessionFile = session.file;
@@ -801,10 +955,23 @@ async function chat(req, res) {
     if (body.sessionId && [...runs.values()].some(r => r.sessionId === body.sessionId)) {
         return sendJson(res, 409, { error: 'This session is already answering a message. Stop it or wait.' });
     }
-    let { bin, args } = chatCommand({ ...body, provider, sessionFile });
+    const isDeepSeek = provider === 'deepseek';
+    const deepseekId = isDeepSeek ? body.sessionId || crypto.randomUUID() : null;
+    const deepseekModel = body.model || deepseekSession?.model || 'deepseek-flash';
+    const requestedEffort = body.effort || deepseekSession?.effort;
+    const deepseekEffort = requestedEffort === 'off' ? 'off' : ['max', 'xhigh', 'ultra'].includes(requestedEffort) ? 'max' : requestedEffort ? 'high' : '';
+    const command = () => isDeepSeek
+        ? { bin: findAgentCli('deepseek'), args: [path.join(SELF_DIR, 'scripts', 'deepseek-chat.mjs'), DEEPSEEK_INSTALL,
+            DEEPSEEK_HOME, deepseekId, deepseekModel, deepseekEffort, body.sessionId ? 'resume' : 'new', body.interactive ? 'interactive' : 'batch'] }
+        : chatCommand({ ...body, provider, sessionFile });
+    let { bin, args } = command();
     // Pi's API keys come with each request from the homepage (X-Pi-Api-Keys: {"deepseek": "sk-..."}) and are
     // used for this run only, never stored here.
-    const headerKeys = provider === 'pi' ? piKeysFromHeader(req.headers['x-pi-api-keys']) : {};
+    const headerKeys = provider === 'pi' || isDeepSeek ? piKeysFromHeader(req.headers['x-pi-api-keys']) : {};
+    const deepseekKey = isDeepSeek && (headerKeys.DEEPSEEK_API_KEY || piKeyEnv().DEEPSEEK_API_KEY);
+    if (isDeepSeek && !deepseekKey) return sendJson(res, 400, { error: 'Add a DeepSeek API key in Settings → My CLIs.' });
+    const screenshots = isDeepSeek ? deepseekScreenshots(body.deepseekScreenshots) : [];
+    if (screenshots.length && deepseekModel !== 'deepseek-flash') return sendJson(res, 400, { error: 'Choose DeepSeek Flash to send screenshots.' });
     const runId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
     res.writeHead(200, {
@@ -821,8 +988,8 @@ async function chat(req, res) {
 
     // A missing CLI is installed right here (Claude Code and Codex together; Pi on its own), and the chat goes on.
     if (!bin) {
-        await installMissingClis(runId, event => write(JSON.stringify(event)), provider === 'pi' ? ['pi'] : ['claude', 'codex']);
-        ({ bin, args } = chatCommand({ ...body, provider, sessionFile }));
+        await installMissingClis(runId, event => write(JSON.stringify(event)), ['pi', 'deepseek'].includes(provider) ? [provider] : ['claude', 'codex']);
+        ({ bin, args } = command());
         const status = bin ? (await authStatus())[provider] : null;
         if (!bin || !(status.loggedIn || Object.keys(headerKeys).length)) {
             write(JSON.stringify({ type: 'edge_api_install', state: bin ? 'needs_login' : 'failed', provider,
@@ -848,26 +1015,56 @@ async function chat(req, res) {
     delete env.AISYSTEM_APPROVAL;
     Object.assign(env, { AISYSTEM_APPROVAL: approvalToken, AISYSTEM_APPROVAL_SOCKET: APPROVAL_SOCKET });
 
-    const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (isDeepSeek) Object.assign(env, { DEEPSEEK_API_KEY: deepseekKey, AISYSTEM_DEEPSEEK_CWD: cwd });
+    if (isDeepSeek) await fsp.mkdir(DEEPSEEK_TRANSCRIPTS, { recursive: true, mode: 0o700 });
+    const child = spawn(isDeepSeek ? process.execPath : bin, args, { cwd, env, stdio: isDeepSeek ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['pipe', 'pipe', 'pipe'] });
     child.stdin.on('error', () => {});
-    child.stdin.end(body.message);
+    child.stdin.end(isDeepSeek ? JSON.stringify({ message: body.message, screenshots }) : body.message);
     const record = { runId, provider, cwd, sessionId: body.sessionId || null, startedAt, child, buf,
-        message: String(body.message).slice(0, MAX_ATTACH_MESSAGE), approval, approvals: new Map() };
+        message: String(body.message).slice(0, MAX_ATTACH_MESSAGE), approval, approvals: new Map(), questions: new Map() };
+    if (isDeepSeek) {
+        record.saveDeepSeek = event => {
+            if (!transcript) return;
+            transcript = transcript.then(() => saveDeepSeekEvent(deepseekId, event));
+            transcript.catch(() => {});
+        };
+        child.on('message', event => receiveDeepSeekQuestion(record, event));
+    }
     runs.set(runId, record);
     approvalRuns.set(approvalToken, record);
     const timer = setTimeout(() => child.kill('SIGTERM'), MAX_RUN_SECONDS * 1000);
 
     let stderr = '';
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+    let transcript;
+    if (isDeepSeek && body.sessionId) {
+        transcript = openDeepSeekTranscript(deepseekId, { cwd, model: deepseekModel, effort: deepseekEffort, message: body.message });
+    }
     readline.createInterface({ input: child.stdout }).on('line', line => {
+        if (isDeepSeek) {
+            let event;
+            try {
+                event = JSON.parse(line);
+                if (event.type === 'edge_api_progress') {
+                    event.runId = runId;
+                    line = JSON.stringify(event);
+                }
+                if (event.type === 'session' && !transcript) {
+                    transcript = openDeepSeekTranscript(deepseekId, { cwd, model: deepseekModel, effort: deepseekEffort, message: body.message });
+                }
+                record.saveDeepSeek(event);
+            } catch {}
+        }
         if (!record.sessionId) {
             try { record.sessionId = sessionIdFromEvent(provider, JSON.parse(line)); } catch {}
         }
         write(line);
     });
     child.on('error', error => { stderr += `\n${error.message}`; });
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
         clearTimeout(timer);
+        for (const id of record.questions.keys()) finishDeepSeekQuestion(record, id, { cancelled: true }, 'cancelled');
+        if (transcript) await transcript.catch(error => write(JSON.stringify({ type: 'error', message: `Could not save chat: ${error.message}` })));
         runs.delete(runId);
         approvalRuns.delete(approvalToken);
         for (const id of [...record.approvals.keys()]) decideApproval(record, id, 'cancelled');
@@ -897,6 +1094,7 @@ const READ_ONLY_TOOLS = new Set([
     'BashOutput', 'ToolSearch', 'Skill', 'ExitPlanMode', 'EnterPlanMode', // Claude Code (a subagent's own tools are asked for too)
     'read', 'grep', 'find', 'ls', // Pi
 ]);
+const DEEPSEEK_SESSION_TOOLS = new Set(['todo_write', 'ask_user_question', 'exit_plan_mode']);
 const APPROVAL_TEXT_MAX = 20000;
 const clipApprovalText = text => text.length > APPROVAL_TEXT_MAX
     ? `${text.slice(0, APPROVAL_TEXT_MAX)}\n… (${text.length - APPROVAL_TEXT_MAX} more characters)` : text;
@@ -966,6 +1164,7 @@ function requestApproval(request, socket) {
     if (!record || record.buf.ended) {
         return answerHook(socket, false, 'This tool call is not part of a chat started from RunMyServers, so it cannot be approved.');
     }
+    if (record.provider === 'deepseek' && DEEPSEEK_SESSION_TOOLS.has(request.tool)) return answerHook(socket, true);
     const call = describeToolCall(request.tool, request.input);
     if (!call || record.approval === 'auto') return answerHook(socket, true); // Auto: nothing to ask
 
@@ -1086,7 +1285,10 @@ function parsePs(text) {
 
 async function cliProcesses() {
     const ps = await run('ps', ['-eo', 'pid=,ppid=,etimes=,tty=,comm=,args=', '--cols', '4000']);
-    const list = [];
+    const list = [...runs.values()].filter(r => r.provider === 'deepseek' && r.child.pid).map(r => ({
+        pid: r.child.pid, provider: r.provider, source: 'api', runId: r.runId, sessionId: r.sessionId,
+        status: 'running', cwd: r.cwd, startedAt: r.startedAt,
+    }));
     for (const p of parsePs(ps.stdout)) {
         const record = [...runs.values()].find(r => r.child.pid === p.pid);
         const resumeArg = /(?:--resume|resume|--session)\s+(?:\S*_)?([0-9a-f]{8}-[0-9a-f-]{27})/i.exec(p.args)?.[1] || null;
@@ -1199,6 +1401,7 @@ async function models() {
             })),
         },
         pi: await piModels(),
+        deepseek: { default: 'deepseek-flash', models: Object.entries(DEEPSEEK_MODELS).map(([id, label]) => ({ id, label, efforts: ['high', 'max'] })), efforts: ['high', 'max'] },
     };
 }
 
@@ -1426,6 +1629,7 @@ async function findPiSession(id) {
 
 // A simplified transcript: user and assistant text, tool calls and their results.
 async function sessionMessages(provider, id, limit) {
+    if (provider === 'deepseek') return readDeepSeekMessages(id, limit);
     let file;
     if (provider === 'claude') {
         file = (await findClaudeSession(id))?.file;
@@ -1649,12 +1853,12 @@ async function listDirs(dir) {
 // Folders that already have sessions, with counts, plus suggested ones: the
 // configured folders and the git checkouts directly inside them.
 async function projects() {
-    const [claude, codex, pi] = await Promise.all([listClaudeSessions(null), listCodexSessions(null), listPiSessions(null)]);
+    const [claude, codex, pi, deepseek] = await Promise.all([listClaudeSessions(null), listCodexSessions(null), listPiSessions(null), listDeepSeekSessions(null)]);
     const used = new Map();
-    for (const [provider, list] of [['claude', claude], ['codex', codex], ['pi', pi]]) {
+    for (const [provider, list] of [['claude', claude], ['codex', codex], ['pi', pi], ['deepseek', deepseek]]) {
         for (const s of list) {
             if (!s.cwd) continue;
-            const entry = used.get(s.cwd) || { path: s.cwd, claudeSessions: 0, codexSessions: 0, piSessions: 0, updatedAt: s.updatedAt };
+            const entry = used.get(s.cwd) || { path: s.cwd, claudeSessions: 0, codexSessions: 0, piSessions: 0, deepseekSessions: 0, updatedAt: s.updatedAt };
             entry[`${provider}Sessions`] += 1;
             if (s.updatedAt > entry.updatedAt) entry.updatedAt = s.updatedAt;
             used.set(s.cwd, entry);
@@ -1794,7 +1998,8 @@ async function authStatus() {
         codex.method = /chatgpt/i.test(text) ? 'chatgpt' : /api key/i.test(text) ? 'api-key' : null;
         if (!codex.loggedIn) codex.error = text.slice(-300) || null;
     }
-    return { claude, codex, pi };
+    const dsh = findAgentCli('deepseek');
+    return { claude, codex, pi, deepseek: { installed: Boolean(dsh), path: dsh, loggedIn: piKeys.includes('deepseek'), method: 'api-key' } };
 }
 
 async function setAuth(req, res) {
@@ -1862,12 +2067,12 @@ function streamResponse(res, runId) {
 
 // Starts the CLI's login. Events: edge_api_run, edge_api_login (state, text, url, code), edge_api_exit.
 async function startLogin(provider, res) {
-    if (provider === 'pi') { // Pi runs on API keys, which the homepage stores (POST /v1/auth {"apiKeys"})
+    if (provider === 'pi' || provider === 'deepseek') { // These agents run on API keys, which the homepage stores (POST /v1/auth {"apiKeys"})
         const runId = crypto.randomUUID();
         const emit = streamResponse(res, runId);
         emit({ type: 'edge_api_run', runId, provider, cwd: HOME, hostname: os.hostname(), login: true });
         emit({ type: 'edge_api_login', provider, state: 'failed',
-            text: 'Pi uses an API key: add the DeepSeek key on the homepage (Settings → Light AI). It is sent with each Pi chat and not stored on the servers.' });
+            text: 'Add a DeepSeek API key in Settings → My CLIs.' });
         emit({ type: 'edge_api_exit', runId, sessionId: null, code: null, login: 'failed' });
         return res.end();
     }
@@ -2123,6 +2328,11 @@ async function npmLatest(pkg, fresh) {
 }
 
 async function cliInfo(name, fresh) {
+    if (name === 'deepseek') {
+        const bin = findAgentCli(name);
+        const manifest = bin && await readText(path.join(DEEPSEEK_INSTALL, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
+        return { installed: !!bin, path: bin, method: 'npm', version: manifest ? JSON.parse(manifest).version : null, updateAvailable: false };
+    }
     const bin = findAgentCli(name);
     if (!bin) return { installed: false, path: null, method: null, version: null, latest: await npmLatest(CLI_PACKAGES[name], fresh), updateAvailable: false };
     const real = await fsp.realpath(bin).catch(() => bin);
@@ -2184,7 +2394,7 @@ async function startCliUpdate(req, res) {
         return sendJson(res, 400, { error: `clis must be a list of ${PROVIDERS.join(', ')}.` });
     }
     if (cliUpdating) return sendJson(res, 409, { error: 'The CLIs are already being updated.', updating: cliUpdating });
-    const clis = (body.clis || PROVIDERS).filter(name => findAgentCli(name));
+    const clis = (body.clis || PROVIDERS).filter(name => name !== 'deepseek' && findAgentCli(name));
     if (!clis.length) return sendJson(res, 400, { error: 'None of those CLIs is installed here.' });
     const runId = crypto.randomUUID();
     const emit = streamResponse(res, runId);
@@ -2378,7 +2588,7 @@ async function handle(req, res) {
     const provider = url.searchParams.get('provider') || 'claude';
     const cwd = url.searchParams.get('cwd') || null;
     if (!PROVIDERS.includes(provider) || (cwd && !path.isAbsolute(cwd))) {
-        return sendJson(res, 400, { error: 'provider must be claude, codex or pi, and cwd an absolute path.' });
+        return sendJson(res, 400, { error: `provider must be one of ${PROVIDERS.join(', ')}, and cwd an absolute path.` });
     }
     if (req.method === 'GET' && route === '/report') return sendJson(res, 200, await report());
     if (req.method === 'GET' && route === '/usage') return sendJson(res, 200, await usage());
@@ -2428,6 +2638,14 @@ async function handle(req, res) {
     }
     if (req.method === 'POST' && route === '/chat/stop') return stop(req, res);
     if (req.method === 'POST' && route === '/chat/approve') return approve(req, res);
+    if (req.method === 'POST' && route === '/chat/question') return answerDeepSeekQuestion(req, res);
+    if (req.method === 'POST' && route === '/chat/goal/pause') {
+        const body = await readBody(req);
+        const record = runs.get(body.runId);
+        if (record?.provider !== 'deepseek' || !record.child.connected) return sendJson(res, 404, { error: 'There is no running DeepSeek goal.' });
+        record.child.send({ type: 'goal-pause' }, () => {});
+        return sendJson(res, 202, { state: 'pausing' });
+    }
     if (req.method === 'POST' && route === '/chat/mode') return setApprovalMode(req, res);
     if (req.method === 'POST' && route === '/exec') return startExec(req, res);
     if (req.method === 'POST' && route === '/exec/stop') return stopExec(req, res);
@@ -2445,7 +2663,7 @@ async function handle(req, res) {
     }
     if (req.method === 'GET' && route === '/sessions') {
         const [sessions, processes] = await Promise.all([
-            provider === 'claude' ? listClaudeSessions(cwd) : provider === 'pi' ? listPiSessions(cwd).then(l => l.map(({ file, ...s }) => s)) : listCodexSessions(cwd),
+            provider === 'claude' ? listClaudeSessions(cwd) : provider === 'pi' ? listPiSessions(cwd).then(l => l.map(({ file, ...s }) => s)) : provider === 'deepseek' ? listDeepSeekSessions(cwd) : listCodexSessions(cwd),
             cliProcesses(),
         ]);
         for (const session of sessions) {

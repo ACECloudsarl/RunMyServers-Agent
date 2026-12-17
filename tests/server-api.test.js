@@ -69,6 +69,9 @@ test('tool calls are described exactly for approval', () => {
 });
 
 test('chat requests are validated', () => {
+    assert.equal(api.validateChat({ provider: 'deepseek', model: 'deepseek-flash', message: 'Hello' }), null);
+    assert.equal(api.validateChat({ provider: 'deepseek', model: 'deepseek-v4-pro', message: 'Hello' }), null);
+    assert.match(api.validateChat({ provider: 'deepseek', model: 'codex', message: 'Hello' }), /Choose DeepSeek/);
     assert.equal(api.validateChat({ message: 'hi' }), null);
     assert.match(api.validateChat({ provider: 'gpt', message: 'hi' }), /provider/);
     assert.match(api.validateChat({ message: '' }), /message/);

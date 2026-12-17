@@ -1,3 +1,6 @@
+## 1.12.0 - 2026-12-17
+- Added the official DeepSeek Harness alongside Pi. It supports Flash and Pro, screenshots with Flash, plan reviews, questions, goals, subagents and progress checklists through the RunMyServers chat. Manual approvals apply to Harness tools, including tools called by its subagents.
+
 ## 1.11.1 - 2026-12-17
 - GET /v1/sessions?provider=claude lists each session once. When a folder under ~/.claude/projects was a link to another one (left behind when a project folder is renamed or moved), the agent read the same session files through both names and listed every session there twice. Nothing ran twice; only the list was doubled.
 

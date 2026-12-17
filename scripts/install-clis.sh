@@ -56,6 +56,12 @@ for cli in "${wanted[@]}"; do
             echo "Installing Codex (npm package @openai/codex)…"
             install_npm_cli @openai/codex >/tmp/aisystem-codex-install.log 2>&1 || true
             ;;
+        deepseek)
+            echo "Installing the pinned DeepSeek Harness and SDK…"
+            if [[ ! -x $NODE_BIN/node ]]; then "$DIR/scripts/install-node.sh"; fi
+            PATH="$NODE_BIN:$PATH" "$NODE_BIN/npm" install --prefix /var/lib/aisystem/deepseek-cli --no-fund --no-audit --ignore-scripts \
+                @deepseek-ai/dsh@0.3.0-rc.3 @deepseek-ai/dsh-sdk-client@0.3.0-rc.3 >/tmp/aisystem-deepseek-install.log 2>&1 || true
+            ;;
         pi)
             echo "Installing Pi (npm package @earendil-works/pi-coding-agent)…"
             install_npm_cli @earendil-works/pi-coding-agent >/tmp/aisystem-pi-install.log 2>&1 || true
