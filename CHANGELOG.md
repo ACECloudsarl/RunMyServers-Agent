@@ -1,3 +1,6 @@
+## 1.11.1 - 2026-12-17
+- GET /v1/sessions?provider=claude lists each session once. When a folder under ~/.claude/projects was a link to another one (left behind when a project folder is renamed or moved), the agent read the same session files through both names and listed every session there twice. Nothing ran twice; only the list was doubled.
+
 ## 1.11.0 - 2026-12-16
 - The report now also covers Apache, MySQL / MariaDB, PostgreSQL and PHP-FPM, under `checks.apache`, `checks.mysql`, `checks.postgresql` and `checks.phpfpm`. Each lists its units (for example php8.3-fpm.service or postgresql@16-main.service) with whether they run, failed or start at boot. A family is down when a unit failed, or starts at boot but is not running; a service you switched off on purpose is not a problem. The dashboard's Watch mode rules use this to wake the AI when one of these services stops.
 

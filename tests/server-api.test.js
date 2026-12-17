@@ -353,3 +353,17 @@ test('a chat run buffer replays to a late listener, then streams live', () => {
     buf.listen(after);
     assert.ok(after.writableEnded && after.out.split('\n').length === 4);
 });
+
+test('a Claude project folder linked under a second name is listed once', () => {
+    const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-home-'));
+    const projects = path.join(home, '.claude', 'projects');
+    fs.mkdirSync(path.join(projects, '-opt-app'), { recursive: true });
+    fs.writeFileSync(path.join(projects, '-opt-app', '11111111-2222-4333-8444-555555555555.jsonl'), '');
+    fs.symlinkSync(path.join(projects, '-opt-app'), path.join(projects, '-opt-moved-app'));
+    const out = require('node:child_process').execFileSync(process.execPath, ['-e',
+        `require(${JSON.stringify(path.resolve(__dirname, '../server-api.js'))}).claudeSessionFiles(null).then(f => console.log(f.length))`],
+        { env: { ...process.env, HOME: home } });
+    fs.rmSync(home, { recursive: true, force: true });
+    assert.equal(out.toString().trim(), '1');
+});

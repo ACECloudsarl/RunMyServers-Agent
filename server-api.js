@@ -1309,7 +1309,11 @@ async function claudeSessionFiles(cwd) {
     const dirs = cwd ? [claudeProjectDir(cwd)]
         : (await fsp.readdir(claudeProjectsRoot()).catch(() => [])).map(d => path.join(claudeProjectsRoot(), d));
     const files = [];
+    const seen = new Set(); // a folder linked under a second name (a moved project) holds the same sessions: read it once
     for (const dir of dirs) {
+        const real = await fsp.realpath(dir).catch(() => null);
+        if (!real || seen.has(real)) continue;
+        seen.add(real);
         for (const name of await fsp.readdir(dir).catch(() => [])) {
             if (name.endsWith('.jsonl') && UUID_RE.test(name.slice(0, -6))) files.push(path.join(dir, name));
         }
@@ -2528,4 +2532,4 @@ module.exports = { createRunBuffer, parseStubStatus, parseCacheZones, parseDiskS
     claudeSessionInfo, codexSessionInfo, parsePs, mergeReport, normalizeIp, listDirs, pm2Logs,
     loginHints, isLoginCode, validateAuthBody, stripAnsi, agentCliDirs, findAgentCli, compareVersions,
     validateExec, execUnitArgs, readLogLines, parseUnitState, serviceChecks, parseUnitList, familyState,
-    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall };
+    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall, claudeSessionFiles };
