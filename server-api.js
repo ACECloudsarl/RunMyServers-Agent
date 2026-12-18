@@ -619,6 +619,10 @@ const RUN_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACH_MESSAGE = 100 * 1024;
 // token-by-token events: on a very long run they are the first to be dropped from the buffer
 const isDeltaLine = line => line.includes('"content_block_delta"') || line.startsWith('{"type":"message_update"');
+// Pictures a CLI read (screenshots) come back in its events as base64, again in every later event that repeats the
+// message: one Pi run with a few screenshots replayed as 35 MB. The apps never show them from the stream (the
+// transcript has them), so the replay keeps the event and drops the picture.
+const leanLine = line => (line.length > 65536 ? line.replace(/"data":"[A-Za-z0-9+/=]{4096,}"/g, '"data":""') : line);
 
 // The lines of one chat run, and the responses streaming them (the one that started it, plus
 // any GET /chat/attach). A listener that goes away never stops the run.
@@ -632,6 +636,7 @@ function createRunBuffer() {
             if (ended) return;
             for (const res of listeners) send(res, line);
             if (lean && isDeltaLine(line)) return;
+            line = leanLine(line);
             lines.push(line); bytes += line.length;
             if (bytes > RUN_BUFFER_BYTES && !lean) {
                 lean = true;
@@ -655,11 +660,13 @@ function createRunBuffer() {
     };
 }
 
-// GET /chat/attach?runId= or ?sessionId=: a chat run that is going on (or just ended), replayed
-// from its first line and then live. The first line is {"type":"edge_api_attach",...}.
+// GET /chat/attach?runId= or ?sessionId=: a chat run that is going on, replayed from its first line and then
+// live. The first line is {"type":"edge_api_attach",...}. By runId (the dashboard's automations) a run that just
+// ended is replayed too, for its answer. By sessionId (the chat apps) it is not: the apps then read the session's
+// transcript, which has it all, instead of showing a finished run as working while its replay comes in.
 function attachChat(res, runId, sessionId) {
     const match = r => r.buf && (runId ? r.runId === runId : r.sessionId === sessionId);
-    const record = [...runs.values()].find(match) ?? [...endedRuns.values()].reverse().find(match); // a running one first
+    const record = [...runs.values()].find(match) ?? (runId ? [...endedRuns.values()].reverse().find(match) : null); // a running one first
     if (!record) return sendJson(res, 404, { error: 'No running chat with that runId or sessionId.' });
     res.writeHead(200, {
         'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Run-Id': record.runId,
@@ -1314,19 +1321,46 @@ async function cliProcesses() {
     return list;
 }
 
-function stopProcess(pid, signal) {
+// Every process below `pid` (children, their children...), from one ps listing.
+function descendants(psText, pid) {
+    const kids = new Map();
+    for (const line of psText.split('\n')) {
+        const [child, parent] = line.trim().split(/\s+/).map(Number);
+        if (child && parent) { if (!kids.has(parent)) kids.set(parent, []); kids.get(parent).push(child); }
+    }
+    const out = [], todo = [pid];
+    while (todo.length) for (const child of kids.get(todo.pop()) ?? []) { out.push(child); todo.push(child); }
+    return out;
+}
+
+// When a process started (/proc/<pid>/stat field 22): tells a pid that was reused apart from the one we meant.
+async function processStart(pid) {
+    const stat = await readText(`/proc/${pid}/stat`);
+    return stat ? stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null : null;
+}
+
+// Stops a CLI and the commands it is running. Pi starts each shell command in a session of its own, so the
+// command is not in Pi's process group and kept going after Pi was stopped (a build, a restart, a script).
+// The CLI gets `signal` first (SIGINT lets it save its session); whatever is still running of the CLI and the
+// processes it had at that moment gets SIGTERM after 3 s and SIGKILL after 6 s.
+async function stopProcess(pid, signal) {
+    const ps = await run('ps', ['-eo', 'pid=,ppid=']);
+    const procs = await Promise.all([pid, ...descendants(ps.stdout, pid)].map(async p => ({ pid: p, start: await processStart(p) })));
+    if (!procs[0].start) return false;
     try { process.kill(pid, signal); } catch { return false; }
-    setTimeout(() => { try { process.kill(pid, 0); process.kill(pid, 'SIGKILL'); } catch {} }, 5000).unref();
+    const sweep = async sig => {
+        for (const p of procs) if (p.start && await processStart(p.pid) === p.start) try { process.kill(p.pid, sig); } catch {}
+    };
+    setTimeout(() => sweep('SIGTERM'), 3000).unref();
+    setTimeout(() => sweep('SIGKILL'), 6000).unref();
     return true;
 }
 
 async function stop(req, res) {
     const body = await readBody(req);
-    const record = [...runs.values()].find(r => (body.runId && r.runId === body.runId) ||
-        (body.sessionId && r.sessionId === body.sessionId));
-    if (record) {
-        record.child.kill('SIGINT');
-        setTimeout(() => { if (runs.has(record.runId)) record.child.kill('SIGKILL'); }, 5000).unref();
+    const matches = r => (body.runId && r.runId === body.runId) || (body.sessionId && r.sessionId === body.sessionId);
+    const record = [...runs.values()].find(matches);
+    if (record && await stopProcess(record.child.pid, 'SIGINT')) {
         return sendJson(res, 202, { stopping: record.runId, pid: record.child.pid });
     }
     // Any other Claude or Codex process, by pid or by the session it has open. Only
@@ -1334,8 +1368,14 @@ async function stop(req, res) {
     const processes = await cliProcesses();
     const targets = processes.filter(p => (body.pid && p.pid === Number(body.pid)) ||
         (body.sessionId && p.sessionId === body.sessionId));
-    if (!targets.length) return sendJson(res, 404, { error: 'No running Claude, Codex or Pi process with that runId, sessionId or pid.' });
-    const stopped = targets.filter(p => stopProcess(p.pid, 'SIGTERM')).map(p => p.pid);
+    if (!targets.length) {
+        // the run finished a moment ago (an app still showing it as working): it is stopped, that is what was asked
+        const ended = [...endedRuns.values()].reverse().find(matches);
+        if (ended) return sendJson(res, 200, { ended: ended.runId });
+        return sendJson(res, 404, { error: 'No running Claude, Codex or Pi process with that runId, sessionId or pid.' });
+    }
+    const stopped = [];
+    for (const p of targets) if (await stopProcess(p.pid, 'SIGTERM')) stopped.push(p.pid);
     sendJson(res, 202, { stopping: stopped });
 }
 
@@ -2750,4 +2790,4 @@ module.exports = { createRunBuffer, parseStubStatus, parseCacheZones, parseDiskS
     claudeSessionInfo, codexSessionInfo, parsePs, mergeReport, normalizeIp, listDirs, pm2Logs,
     loginHints, isLoginCode, validateAuthBody, stripAnsi, agentCliDirs, findAgentCli, compareVersions,
     validateExec, execUnitArgs, readLogLines, parseUnitState, serviceChecks, parseUnitList, familyState,
-    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall, claudeSessionFiles };
+    piSessionInfo, parsePiModels, parseCliVersion, piKeysFromHeader, describeToolCall, claudeSessionFiles, descendants };

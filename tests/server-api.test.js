@@ -370,3 +370,20 @@ test('a Claude project folder linked under a second name is listed once', () => 
     fs.rmSync(home, { recursive: true, force: true });
     assert.equal(out.toString().trim(), '1');
 });
+
+test('stopping a CLI also finds the commands it started, however deep', () => {
+    const ps = ' 100 1\n 200 100\n 300 200\n 400 1\n 500 300\n';
+    assert.deepEqual(api.descendants(ps, 100).sort(), [200, 300, 500]);
+    assert.deepEqual(api.descendants(ps, 400), []);
+});
+
+test('a replay keeps the event but not the base64 pictures in it', () => {
+    const buf = api.createRunBuffer();
+    const big = JSON.stringify({ type: 'message_end', message: { content: [{ type: 'image', data: 'A'.repeat(70000) }, { type: 'text', text: 'hi' }] } });
+    buf.push(big);
+    let out = '';
+    buf.listen({ write: s => { out += s; }, end() {}, on() {}, writableEnded: false, destroyed: false });
+    const ev = JSON.parse(out.trim());
+    assert.equal(ev.message.content[0].data, '');
+    assert.equal(ev.message.content[1].text, 'hi');
+});

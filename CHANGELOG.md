@@ -1,3 +1,9 @@
+## 1.12.1 - 2026-12-18
+- Stop now also stops the commands the AI was running. Pi starts each shell command in a session of its own, so a build, a restart or a script it had started kept running after Stop. The agent now stops the CLI and every process it started: they get SIGTERM after 3 s and SIGKILL after 6 s, and a pid that was reused in the meantime is left alone.
+- POST /v1/chat/stop on a chat that has just finished answers 200 {"ended": runId} instead of 404, so an app still showing it as working is told it is over.
+- GET /v1/chat/attach?sessionId= no longer replays a chat that has already finished (it answers 404; the app then reads the transcript). Before, a phone reconnecting after the run ended could get the whole run again (35 MB for one Pi run with screenshots) and show it as working for minutes, where Stop could only fail. Attaching by runId still replays a finished run for the dashboard automations.
+- Replays leave out the base64 pictures inside events (screenshots a CLI read). The apps never show them from the stream; the transcript still has them.
+
 ## 1.12.0 - 2026-12-17
 - Added the official DeepSeek Harness alongside Pi. It supports Flash and Pro, screenshots with Flash, plan reviews, questions, goals, subagents and progress checklists through the RunMyServers chat. Manual approvals apply to Harness tools, including tools called by its subagents.
 
