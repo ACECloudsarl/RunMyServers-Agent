@@ -1505,9 +1505,9 @@ function codexSessionInfo(events) {
         if (event.type === 'turn_context') {
             if (p.model) info.model = p.model;
             if (p.effort) info.effort = p.effort;
-        } else if (event.type === 'event_msg' && p.type === 'user_message' && p.message && !info.firstPrompt) {
+        } else if (event.type === 'event_msg' && p.type === 'user_message' && p.message && !String(p.message).startsWith('[RunMyServers]') && !info.firstPrompt) {
             info.firstPrompt = String(p.message);
-        } else if (event.type === 'codex-user' && event.text && !event.text.startsWith('<') && !info.firstPrompt) {
+        } else if (event.type === 'codex-user' && event.text && !/^(<|# AGENTS\.md instructions|\[RunMyServers\])/.test(event.text) && !info.firstPrompt) { // not the context Codex adds, nor the app's own prompts
             // Codex also adds its own context as user messages wrapped in <tags>.
             info.firstPrompt = event.text;
         }
@@ -1842,18 +1842,22 @@ async function codexUsage() {
         if (!stat) continue;
         const handle = await fsp.open(f, 'r');
         try {
-            const length = Math.min(stat.size, 4 * 1024 * 1024);
-            const buffer = Buffer.alloc(length);
-            await handle.read(buffer, 0, length, stat.size - length);
-            const lines = buffer.toString('utf8').split('\n').reverse();
-            for (const line of lines) {
-                if (!line.includes('"rate_limits"')) continue;
-                let event;
-                try { event = JSON.parse(line); } catch { continue; }
-                const limits = event.payload?.rate_limits;
-                // Codex also logs other limit ids (e.g. "premium") with no windows right after the real one: skip those
-                if (!limits || (!limits.primary && !limits.secondary)) continue;
-                return { available: true, ...parseCodexRateLimits(limits), checkedAt: event.timestamp || stat.mtime.toISOString(), source: 'last Codex run' };
+            // the dashboard asks every 10 s during a Codex chat: the end of the newest file nearly always has it
+            for (const size of [256 * 1024, 4 * 1024 * 1024]) {
+                const length = Math.min(stat.size, size);
+                const buffer = Buffer.alloc(length);
+                await handle.read(buffer, 0, length, stat.size - length);
+                const lines = buffer.toString('utf8').split('\n').reverse();
+                for (const line of lines) {
+                    if (!line.includes('"rate_limits"')) continue;
+                    let event;
+                    try { event = JSON.parse(line); } catch { continue; }
+                    const limits = event.payload?.rate_limits;
+                    // Codex also logs other limit ids (e.g. "premium") with no windows right after the real one: skip those
+                    if (!limits || (!limits.primary && !limits.secondary)) continue;
+                    return { available: true, ...parseCodexRateLimits(limits), checkedAt: event.timestamp || stat.mtime.toISOString(), source: 'last Codex run' };
+                }
+                if (length === stat.size) break;
             }
         } finally {
             await handle.close();

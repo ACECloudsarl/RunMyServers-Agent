@@ -1,3 +1,7 @@
+## 1.12.3 - 2026-12-18
+- Codex sessions are no longer named after the AGENTS.md text or the environment block Codex adds by itself, nor after a RunMyServers usage-limit message. The list shows your first real message.
+- Codex usage is read from the end of the newest session file first, so the dashboard can check it every 10 seconds during a chat at almost no cost.
+
 ## 1.12.2 - 2026-12-18
 - DeepSeek can start read-only planning and submit its plan for approval directly in chat.
 - Flash and Pro can show screenshots from their session's output folder in RunMyServers chat.
