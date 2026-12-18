@@ -42,6 +42,7 @@ const readline = require('node:readline');
 const crypto = require('node:crypto');
 const { stripVTControlCharacters } = require('node:util');
 const { spawn, execFile } = require('node:child_process');
+const { sendScreenshot } = require('./scripts/deepseek-screenshots.js');
 
 const CONFIG_DIR = process.env.AISYSTEM_CONFIG_DIR || '/etc/aisystem';
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
@@ -1101,7 +1102,7 @@ const READ_ONLY_TOOLS = new Set([
     'BashOutput', 'ToolSearch', 'Skill', 'ExitPlanMode', 'EnterPlanMode', // Claude Code (a subagent's own tools are asked for too)
     'read', 'grep', 'find', 'ls', // Pi
 ]);
-const DEEPSEEK_SESSION_TOOLS = new Set(['todo_write', 'ask_user_question', 'exit_plan_mode']);
+const DEEPSEEK_SESSION_TOOLS = new Set(['todo_write', 'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'get_goal', 'create_goal', 'update_goal']);
 const APPROVAL_TEXT_MAX = 20000;
 const clipApprovalText = text => text.length > APPROVAL_TEXT_MAX
     ? `${text.slice(0, APPROVAL_TEXT_MAX)}\n… (${text.length - APPROVAL_TEXT_MAX} more characters)` : text;
@@ -2675,6 +2676,11 @@ async function handle(req, res) {
     if (req.method === 'PUT' && attachment && UUID_RE.test(attachment[1])) {
         if (req.headers['content-type'] !== 'application/octet-stream') return sendJson(res, 415, { error: 'Send a binary attachment.' });
         return storeChatAttachment(req, res, attachment[1] + (attachment[2] || ''));
+    }
+    if (['GET', 'HEAD'].includes(req.method) && route === '/chat/deepseek-screenshot') {
+        const id = url.searchParams.get('sessionId');
+        if (UUID_RE.test(id ?? '') && await sendScreenshot(req, res, path.join(DEEPSEEK_HOME, 'screenshots', id), url.searchParams.get('path'))) return;
+        return sendJson(res, 404, { error: 'Screenshot unavailable.' });
     }
     if (req.method === 'POST' && route === '/chat/stop') return stop(req, res);
     if (req.method === 'POST' && route === '/chat/approve') return approve(req, res);

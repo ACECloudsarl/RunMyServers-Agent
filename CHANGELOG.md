@@ -1,3 +1,7 @@
+## 1.12.2 - 2026-12-18
+- DeepSeek can start read-only planning and submit its plan for approval directly in chat.
+- Flash and Pro can show screenshots from their session's output folder in RunMyServers chat.
+
 ## 1.12.1 - 2026-12-18
 - Stop now also stops the commands the AI was running. Pi starts each shell command in a session of its own, so a build, a restart or a script it had started kept running after Stop. The agent now stops the CLI and every process it started: they get SIGTERM after 3 s and SIGKILL after 6 s, and a pid that was reused in the meantime is left alone.
 - POST /v1/chat/stop on a chat that has just finished answers 200 {"ended": runId} instead of 404, so an app still showing it as working is told it is over.

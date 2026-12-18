@@ -9,4 +9,4 @@
 - insert:
     - id: runmyservers-approvals
       name: ./approval-deepseek.mjs
-      inject: [tools, planMode]
+      inject: [tools, planMode, systemPrompt]
